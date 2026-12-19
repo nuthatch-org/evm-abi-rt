@@ -1,0 +1,7 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+
+-- Every goal that isn't answered by hand goes to the default tactic. Most of this crate's goals are
+-- bounds and overflow facts that follow linearly from a check just before them, which is what the
+-- tactic is for. `Invariants.antt` gives each loop its invariant and measure, and each recursive
+-- function its size.
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

@@ -1,0 +1,4 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+
+-- Lemmas that other crates, such as the oracle, may import as Rattle.evm_abi_rt.specs.Lemmas.NAME.
+pub mod Words

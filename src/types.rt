@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Compact type descriptors, and the shape of each type in an encoding.
+//!
+//! A descriptor is a byte string in prefix order:
+//!
+//! | Bytes | Type |
+//! |---|---|
+//! | `01 n` | `uint(8n)`, for `n` in 1..=32 |
+//! | `02 n` | `int(8n)`, for `n` in 1..=32 |
+//! | `03` | `address` |
+//! | `04` | `bool` |
+//! | `05 n` | `bytesN`, for `n` in 1..=32 |
+//! | `06` | `bytes` |
+//! | `07` | `string` |
+//! | `08` | `function` (an address and a selector, `bytes24` on the wire) |
+//! | `10 T` | `T[]` |
+//! | `11 kk kk T` | `T[k]`, for a big-endian `k` in 1..=65535 |
+//! | `12 c T1 .. Tc` | `(T1, .., Tc)`, for `c` in 1..=255 |
+//!
+//! Solidity has no empty tuple or zero-length fixed array below the top level, and refusing them
+//! means that every element's head is at least one word. That is what bounds a dynamic array's
+//! length by the size of the payload.
+
+use crate::error::{Code, Error, fail};
+
+pub const UINT: u8 = 0x01;
+pub const INT: u8 = 0x02;
+pub const ADDRESS: u8 = 0x03;
+pub const BOOL: u8 = 0x04;
+pub const FIXED_BYTES: u8 = 0x05;
+pub const BYTES: u8 = 0x06;
+pub const STRING: u8 = 0x07;
+pub const FUNCTION: u8 = 0x08;
+pub const ARRAY: u8 = 0x10;
+pub const FIXED_ARRAY: u8 = 0x11;
+pub const TUPLE: u8 = 0x12;
+
+/// How deeply a descriptor may nest.
+pub const MAX_DEPTH: u8 = 32;
+
+/// Where a static head size saturates: 2^40 bytes, far beyond any frame.
+pub const HEAD_CAP: u64 = 1 << 40;
+
+/// What decoding needs to know about a type before it reaches the type's value.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    /// Where the type's descriptor ends.
+    pub end: usize,
+    /// Whether its encoding has a tail, so that its parent's head holds an offset.
+    pub dynamic: bool,
+    /// How many bytes it takes in its parent's head: 32 if it is dynamic, and its whole static
+    /// encoding otherwise, saturated at `HEAD_CAP`.
+    pub head: u64,
+}
+
+/// The tag at `at`, if the descriptor has one.
+pub fn tag(ty: &[u8], at: usize) -> Result<u8, Error>
+    ensures { elim result [ Ok _ ↦ at < length ty.now | Err _ ↦ ⊤ ] }
+{
+    if at >= ty.len() {
+        return fail(Code::Type, at);
+    }
+    Ok(ty[at])
+}
+
+/// Whether a tag is a value type, which an event stores in its topic as it is. Every other indexed
+/// type is stored as the keccak-256 hash of its encoding.
+pub fn is_value_type(tag: u8) -> bool {
+    tag == UINT || tag == INT || tag == ADDRESS || tag == BOOL || tag == FIXED_BYTES || tag == FUNCTION
+}
+
+/// `a + b`, saturated at `HEAD_CAP`.
+pub fn add_heads(a: u64, b: u64) -> u64
+    requires { (a ≤ specs.HEAD_CAP) × (b ≤ specs.HEAD_CAP) }
+    ensures { (result ≤ specs.HEAD_CAP) × (a ≤ result) × (b ≤ result) }
+{
+    if a + b > HEAD_CAP { HEAD_CAP } else { a + b }
+}
+
+/// `a * count`, saturated at `HEAD_CAP`.
+pub fn times_heads(a: u64, count: u16) -> u64
+    requires { (a ≤ specs.HEAD_CAP) × (1 ≤ count) }
+    ensures { (result ≤ specs.HEAD_CAP) × (a ≤ result) }
+{
+    // a ≤ 2^40 and count < 2^16, so the product is below 2^56 and can't wrap. Each step adds at
+    // most `a`, so the loop stays linear for the prover.
+    let mut total = a;
+    let mut done: u16 = 1;
+    while done < count {
+        if total > HEAD_CAP - a {
+            return HEAD_CAP;
+        }
+        total += a;
+        done += 1;
+    }
+    total
+}
+
+/// The shape of the type at `at`, after checking its descriptor.
+///
+/// It recurses only into a type's own children, each time with one less unit of `fuel`, so it
+/// returns on every descriptor and visits each byte of it at most once per level.
+pub fn shape(ty: &[u8], at: usize, fuel: u8) -> Result<Shape, Error>
+    ensures {
+        elim result [
+          | Ok s ↦ (at < s.end) × (s.end ≤ length ty.now) × (32 ≤ s.head) × (s.head ≤ specs.HEAD_CAP)
+              × (s.dynamic ≡ true → s.head ≡ 32)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if fuel == 0 {
+        return fail(Code::DepthExceeded, at);
+    }
+    let kind = tag(ty, at)?;
+    if kind == UINT || kind == INT || kind == FIXED_BYTES {
+        let width = tag(ty, at + 1)?;
+        if width == 0 || width > 32 {
+            return fail(Code::Type, at + 1);
+        }
+        return Ok(Shape { end: at + 2, dynamic: false, head: 32 });
+    }
+    if kind == ADDRESS || kind == BOOL || kind == FUNCTION {
+        return Ok(Shape { end: at + 1, dynamic: false, head: 32 });
+    }
+    if kind == BYTES || kind == STRING {
+        return Ok(Shape { end: at + 1, dynamic: true, head: 32 });
+    }
+    if kind == ARRAY {
+        let element = shape(ty, at + 1, fuel - 1)?;
+        return Ok(Shape { end: element.end, dynamic: true, head: 32 });
+    }
+    if kind == FIXED_ARRAY {
+        let count = fixed_count(ty, at)?;
+        let element = shape(ty, at + 3, fuel - 1)?;
+        if element.dynamic {
+            return Ok(Shape { end: element.end, dynamic: true, head: 32 });
+        }
+        return Ok(Shape { end: element.end, dynamic: false, head: times_heads(element.head, count) });
+    }
+    if kind == TUPLE {
+        let count = tag(ty, at + 1)?;
+        if count == 0 {
+            return fail(Code::Type, at + 1);
+        }
+        let mut field = at + 2;
+        let mut seen: u8 = 0;
+        let mut dynamic = false;
+        let mut head: u64 = 0;
+        while seen < count {
+            let inner = shape(ty, field, fuel - 1)?;
+            if inner.dynamic {
+                dynamic = true;
+            }
+            head = add_heads(head, inner.head);
+            field = inner.end;
+            seen += 1;
+        }
+        if dynamic {
+            return Ok(Shape { end: field, dynamic: true, head: 32 });
+        }
+        return Ok(Shape { end: field, dynamic: false, head });
+    }
+    fail(Code::Type, at)
+}
+
+/// The length `k` of a fixed array `T[k]` whose tag is at `at`.
+pub fn fixed_count(ty: &[u8], at: usize) -> Result<u16, Error>
+    ensures { elim result [ Ok k ↦ (1 ≤ k) × (at + 3 ≤ length ty.now) | Err _ ↦ ⊤ ] }
+{
+    if at >= ty.len() || ty.len() - at < 3 {
+        return fail(Code::Type, at);
+    }
+    let count = (ty[at + 1] as u16) * 256 + ty[at + 2] as u16;
+    if count == 0 {
+        return fail(Code::Type, at + 1);
+    }
+    Ok(count)
+}
+
+/// The width in bytes of `uintN`, `intN` or `bytesN` whose tag is at `at`.
+pub fn width(ty: &[u8], at: usize) -> Result<usize, Error>
+    ensures { elim result [ Ok n ↦ (1 ≤ n) × (n ≤ 32) × (at + 2 ≤ length ty.now) | Err _ ↦ ⊤ ] }
+{
+    if at >= ty.len() || ty.len() - at < 2 {
+        return fail(Code::Type, at);
+    }
+    let n = ty[at + 1];
+    if n == 0 || n > 32 {
+        return fail(Code::Type, at + 1);
+    }
+    Ok(n as usize)
+}

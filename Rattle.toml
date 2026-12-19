@@ -1,0 +1,23 @@
+# The shed manifest for evm-abi-rt. The package root is the decoder crate, `evm_abi_rt`
+# (src/lib.rt, specs/, lemmas/, proofs/), so `shed check` validates it as shed's usual layout.
+#
+# The stdin/stdout oracle, crate `evm_abi_oracle`, is a second crate in its own Bazel package,
+# oracle/, since a Rattle rule takes its whole package's src/, specs/ and proofs/. shed v0.1 manages
+# one crate per manifest, so the BUILD files are written by hand: `shed check` and `shed prove`
+# work as usual, but `shed sync` would replace them with a library-only BUILD.bazel. README.md has
+# the details.
+
+[package]
+name = "evm_abi_rt"
+version = "0.1.0"
+edition = "2024"
+proved = true
+description = "A formally verified EVM ABI and event log decoder (evm-abi-rt), and a zero-FFI stdin/stdout oracle for Nuthatch"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nuthatch-org/evm-abi-rt"
+rattle = { path = "../rattle/rattle" }
+
+[build]
+o3 = false
+with_tests = false
+proves_on_build = true

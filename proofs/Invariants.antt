@@ -1,0 +1,158 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+
+-- Loop invariants and measures, and the sizes that make the decoder's recursion end.
+--
+-- Termination has two parts. Each loop's measure is a count of what is left, which falls by one on
+-- each turn. Each recursive call spends a unit of `fuel`, which starts at MAX_DEPTH (32), and the
+-- decoder's cycle `value → same/fields → element → value` spends exactly one unit on its way
+-- round, so the sizes below are `4 * fuel` plus the function's place in the cycle. Nothing here
+-- depends on the payload's offsets, so cyclic, overlapping or huge offsets can't make it diverge.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.evm_abi_rt.crate.given use
+    decode-fields-given, decode-same-given, event-event_into-given, render-impl-Sink-decimal-given,
+    render-impl-Sink-hex-given, render-impl-Sink-quantity-given, types-shape-given,
+    types-times_heads-given, utf8-valid-given, word-low64-given, word-negate-given, word-ones-given,
+    word-zeros-given
+from Rattle.evm_abi_rt.specs use HEAD_CAP, be_from, low64
+from Rattle.evm_abi_rt.types use error-Code, render-Sink, types-Shape
+from RattleOwnership.References use MutValue, RefValue
+from native.List use drop, length
+from std.Bool use Bool
+from std.List use List
+from std.Path use ◌≡◌
+
+-- Recursion.
+
+abbrev pub types-shape-size : RefValue (List ℕ) → ℕ → ℕ → ℕ
+types-shape-size _ _ fuel = fuel
+
+abbrev pub decode-value-size :
+    MutValue render-Sink → RefValue (List ℕ) → ℕ → RefValue (List ℕ) → ℕ → Bool → ℕ → ℕ
+decode-value-size _ _ _ _ _ _ fuel = 4 * fuel
+
+abbrev pub decode-element-size :
+    MutValue render-Sink → RefValue (List ℕ) → ℕ → ℕ → RefValue (List ℕ) → ℕ → types-Shape → Bool → ℕ → ℕ
+decode-element-size _ _ _ _ _ _ _ _ fuel = 4 * fuel + 1
+
+abbrev pub decode-same-size :
+    MutValue render-Sink → RefValue (List ℕ) → ℕ → ℕ → error-Code → RefValue (List ℕ) → ℕ → types-Shape → Bool → ℕ → ℕ
+decode-same-size _ _ _ _ _ _ _ _ _ fuel = 4 * fuel + 2
+
+abbrev pub decode-fields-size :
+    MutValue render-Sink → RefValue (List ℕ) → ℕ → RefValue (List ℕ) → ℕ → Bool → ℕ → ℕ
+decode-fields-size _ _ _ _ _ _ fuel = 4 * fuel + 2
+
+-- Rendering.
+
+abbrev pub render-impl-Sink-hex {𝓁} : render-impl-Sink-hex-given {𝓁, _}
+render-impl-Sink-hex = record {
+  loop-index = λ now. now.index ≤ length now.bytes.now;
+  loop-index-measure = λ now. length now.bytes - now.index;
+}
+
+abbrev pub render-impl-Sink-quantity {𝓁} : render-impl-Sink-quantity-given {𝓁, _}
+render-impl-Sink-quantity = record {
+  loop-first = λ now. now.first ≤ length now.bytes.now;
+  loop-first-measure = λ now. length now.bytes - now.first;
+}
+
+abbrev pub render-impl-Sink-decimal {𝓁} : render-impl-Sink-decimal-given {𝓁, _}
+render-impl-Sink-decimal = record {
+  loop-count = λ now. (now.count ≤ 20) × (length now.digits ≡ 20);
+  loop-count-measure = λ now. 20 - now.count;
+  loop-left = λ now. (now.left ≤ 20) × (length now.digits ≡ 20);
+  loop-left-measure = λ now. now.left;
+}
+
+-- Words.
+
+abbrev pub word-zeros {𝓁} : word-zeros-given {𝓁, _}
+word-zeros = record {
+  loop-index = λ now. (now.start ≤ now.index) × (now.index ≤ now.end) × (now.end ≤ length now.w.now);
+  loop-index-measure = λ now. now.end - now.index;
+}
+
+abbrev pub word-ones {𝓁} : word-ones-given {𝓁, _}
+word-ones = record {
+  loop-index = λ now. (now.start ≤ now.index) × (now.index ≤ now.end) × (now.end ≤ length now.w.now);
+  loop-index-measure = λ now. now.end - now.index;
+}
+
+-- The accumulator and the bytes still to read spell the word's low 64 bits.
+abbrev pub word-low64 {𝓁} : word-low64-given {𝓁, _}
+word-low64 = record {
+  loop-index = λ now.
+      (24 ≤ now.index) × (now.index ≤ 32) × (length now.w.now ≡ 32)
+      × (be_from now.value (drop now.index now.w.now) ≡ low64 now.w.now);
+  loop-index-measure = λ now. 32 - now.index;
+}
+
+abbrev pub word-negate {𝓁} : word-negate-given {𝓁, _}
+word-negate = record {
+  loop-index = λ now. (now.index ≤ 32) × (now.carry ≤ 1) × (length now.w.now ≡ 32) × (length now.out ≡ 32);
+  loop-index-measure = λ now. now.index;
+}
+
+-- Types.
+
+abbrev pub types-times_heads {𝓁} : types-times_heads-given {𝓁, _}
+types-times_heads = record {
+  loop-done = λ now. (now.a ≤ now.total) × (now.total ≤ HEAD_CAP) × (now.done ≤ now.count);
+  loop-done-measure = λ now. now.count - now.done;
+}
+
+abbrev pub types-shape {𝓁} : types-shape-given {𝓁, _}
+types-shape = record {
+  loop-seen = λ now.
+      (now.at < now.field) × (now.field ≤ length now.ty.now) × (now.head ≤ HEAD_CAP)
+      × (0 < now.seen → 32 ≤ now.head) × (now.seen ≤ now.count) × (0 < now.fuel);
+  loop-seen-measure = λ now. now.count - now.seen;
+}
+
+-- Decoding. Each turn's head stays inside the data, because `element` only returns once the
+-- element's whole head is inside it.
+
+abbrev pub decode-same {𝓁} : decode-same-given {𝓁, _}
+decode-same = record {
+  loop-index = λ now.
+      (now.base ≤ now.head) × (now.head ≤ length now.data.now) × (now.index ≤ now.count)
+      × (32 ≤ now.form.head) × (now.form.head ≤ HEAD_CAP);
+  loop-index-measure = λ now. now.count - now.index;
+}
+
+abbrev pub decode-fields {𝓁} : decode-fields-given {𝓁, _}
+decode-fields = record {
+  loop-seen = λ now.
+      (now.base ≤ now.head) × (now.head ≤ length now.data.now) × (now.at < now.field)
+      × (now.field ≤ length now.ty.now) × (now.seen ≤ now.count);
+  loop-seen-measure = λ now. now.count - now.seen;
+}
+
+-- Strings.
+
+abbrev pub utf8-valid {𝓁} : utf8-valid-given {𝓁, _}
+utf8-valid = record {
+  loop-index = λ now. now.index ≤ length now.bytes.now;
+  loop-index-measure = λ now. length now.bytes - now.index;
+  loop-next = λ now.
+      (2 ≤ now.next) × (now.next ≤ now.more + 1) × (now.more ≤ 3)
+      × (now.index + now.more < length now.bytes.now);
+  loop-next-measure = λ now. now.more + 1 - now.next;
+}
+
+-- Events.
+
+abbrev pub event-event_into {𝓁} : event-event_into-given {𝓁, _}
+event-event_into = record {
+  loop-seen = λ now.
+      (2 ≤ now.at) × (now.at ≤ length now.desc.now) × (now.indexed ≤ now.seen) × (now.seen ≤ now.count);
+  loop-seen-measure = λ now. now.count - now.seen;
+  loop-done = λ now.
+      (2 ≤ now.param) × (now.param ≤ length now.desc.now) × (now.head ≤ length now.data.now)
+      × (now.topic ≤ length now.topics.now) × (now.done ≤ now.count);
+  loop-done-measure = λ now. now.count - now.done;
+}

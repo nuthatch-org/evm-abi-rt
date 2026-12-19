@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The canonical text that the decoder writes, and the work budget that bounds it.
+//!
+//! Numbers are hexadecimal with no leading zeros (`0x0` for zero), signed numbers carry a `-`
+//! before the `0x` of their magnitude, and byte strings are lowercase hex. `README.md` has the
+//! whole grammar.
+
+use crate::error::{Code, Error, fail};
+
+/// Where decoded text goes, and how much more work the decoder may do.
+///
+/// Every value costs at least one unit, and a `bytes` or `string` value costs one more for each
+/// byte that it copies. A payload of `n` bytes gets `BUDGET_PER_BYTE * n + BUDGET_BASE` units, so
+/// overlapping offsets, which can make a short payload describe a huge value, are refused with
+/// `BudgetExceeded` instead of exhausting memory.
+#[derive(Drop)]
+pub struct Sink {
+    pub out: Vec<u8>,
+    pub budget: u64,
+}
+
+pub const BUDGET_BASE: u64 = 1024;
+pub const BUDGET_PER_BYTE: u64 = 4;
+
+/// The budget for a payload of `size` bytes. Frames hold at most 16 MiB, but this saturates
+/// anyway, so it is total for every `usize`.
+pub fn budget_for(size: usize) -> u64 {
+    let size = size as u64;
+    if size > (u64::MAX - BUDGET_BASE) / BUDGET_PER_BYTE {
+        return u64::MAX;
+    }
+    size * BUDGET_PER_BYTE + BUDGET_BASE
+}
+
+impl Sink {
+    pub fn new(budget: u64) -> Sink
+        ensures { result.budget ≡ budget }
+    {
+        Sink { out: Vec::new(), budget }
+    }
+
+    /// Spends `units` of the budget, or refuses at `at` if too few are left.
+    pub fn charge(&mut self, units: u64, at: usize) -> Result<(), Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ self.new.budget + units ≡ self.old.budget
+              | Err _ ↦ self.new.budget ≡ self.old.budget
+            ]
+        }
+    {
+        if units > self.budget {
+            return fail(Code::BudgetExceeded, at);
+        }
+        self.budget -= units;
+        Ok(())
+    }
+
+    pub fn byte(&mut self, value: u8)
+        ensures { self.new.budget ≡ self.old.budget }
+    {
+        self.out.push(value);
+    }
+
+    pub fn text(&mut self, bytes: &[u8])
+        ensures { self.new.budget ≡ self.old.budget }
+    {
+        self.out.extend_from_slice(bytes);
+    }
+
+    /// Each byte as two lowercase hex digits.
+    pub fn hex(&mut self, bytes: &[u8])
+        ensures { self.new.budget ≡ self.old.budget }
+    {
+        let mut index = 0;
+        while index < bytes.len() {
+            let value = bytes[index];
+            self.out.push(digit(value / 16));
+            self.out.push(digit(value % 16));
+            index += 1;
+        }
+    }
+
+    /// A big-endian number as `0x` and hex digits, with no leading zeros.
+    pub fn quantity(&mut self, bytes: &[u8])
+        ensures { self.new.budget ≡ self.old.budget }
+    {
+        self.text(b"0x");
+        let mut first = 0;
+        while first < bytes.len() && bytes[first] == 0 {
+            first += 1;
+        }
+        if first == bytes.len() {
+            self.out.push(b'0');
+            return;
+        }
+        let lead = bytes[first];
+        if lead >= 16 {
+            self.out.push(digit(lead / 16));
+        }
+        self.out.push(digit(lead % 16));
+        self.hex(bytes.split_at(first + 1).1);
+    }
+
+    /// A number in decimal.
+    pub fn decimal(&mut self, value: u64)
+        ensures { self.new.budget ≡ self.old.budget }
+    {
+        // 2^64 - 1 has 20 digits, so `rest` is zero by the time `count` reaches 20.
+        let mut digits = [0u8; 20];
+        let mut count = 0;
+        let mut rest = value;
+        while count < 20 {
+            digits[count] = b'0' + (rest % 10) as u8;
+            count += 1;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        let mut left = count;
+        while left > 0 {
+            left -= 1;
+            self.out.push(digits[left]);
+        }
+    }
+}
+
+/// The lowercase hex digit for `value`.
+pub fn digit(value: u8) -> u8
+    requires { value < 16 }
+    ensures { ((value < 10) × (result ≡ 48 + value)) ⊎ ((10 ≤ value) × (result ≡ 87 + value)) }
+{
+    if value < 10 { b'0' + value } else { b'a' + (value - 10) }
+}
+
+/// The line that the oracle prints for a refusal, without its newline:
+/// `err NUMBER NAME @OFFSET`.
+pub fn describe(error: Error) -> Vec<u8> {
+    let mut sink = Sink::new(0);
+    sink.text(b"err ");
+    sink.decimal(error.code.number() as u64);
+    sink.byte(b' ');
+    sink.text(error.code.name());
+    sink.text(b" @");
+    sink.decimal(error.at as u64);
+    let Sink { out, budget: _ } = sink;
+    out
+}

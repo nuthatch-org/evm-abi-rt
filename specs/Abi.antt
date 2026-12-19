@@ -1,0 +1,77 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+
+-- The definitions behind `specs.NAME` in evm_abi_rt's contracts. Everything that a contract promises
+-- about untrusted calldata and event logs is stated with these definitions, so reading this file,
+-- the contracts in `src/` and `BUILD.bazel` is enough to know what the build proves.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌<◌, ◌≤◌
+from native.List use drop, length, take
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- The ABI's unit: every head slot, length prefix and padded tail is a whole number of words.
+abbrev pub WORD : ℕ
+WORD = 32
+
+-- How deeply a type descriptor may nest. Each recursive call spends one unit of this fuel, so the
+-- decoder's recursion is bounded by the type and never by the bytes of the payload.
+abbrev pub MAX_DEPTH : ℕ
+MAX_DEPTH = 32
+
+-- A static head size saturates here. It is far beyond the largest frame (16 MiB), so a saturated
+-- size never fits and is always refused, and no head-size arithmetic can wrap a `u64`.
+abbrev pub HEAD_CAP : ℕ
+HEAD_CAP = 1099511627776
+
+-- The largest offset or length that a word may carry: 2^64 - 1. A word whose top 24 bytes aren't
+-- zero is refused before any arithmetic, so no offset or length can wrap.
+abbrev pub U64_MAX : ℕ
+U64_MAX = 18446744073709551615
+
+-- `n` bytes from `pos` lie inside a buffer of `len` bytes. Every read of untrusted bytes is
+-- guarded by this fact, which is the bounds-safety half of each contract below.
+abbrev pub Fits : ℕ → ℕ → ℕ → Type 0
+Fits pos n len = pos + n ≤ len
+
+-- An offset that starts on a word boundary. Strict decoding refuses any other.
+abbrev pub Aligned : ℕ → Type 0
+Aligned offset = offset % 32 ≡ 0
+
+-- The number of zero bytes that pad `n` bytes up to a whole number of words.
+abbrev pub padding : ℕ → ℕ
+padding n = (32 - n % 32) % 32
+
+-- The 32-byte word that starts at `pos`.
+abbrev pub word_at : List ℕ → ℕ → List ℕ
+word_at bytes pos = take 32 (drop pos bytes)
+
+-- The big-endian number that a list of bytes spells, read from the left with an accumulator.
+abbrev pub be_from : ℕ → List ℕ → ℕ
+be_from acc [] = acc
+be_from acc (x ∷ rest) = be_from (acc * 256 + x) rest
+
+abbrev pub be : List ℕ → ℕ
+be bytes = be_from 0 bytes
+
+-- Every byte of a list is zero.
+abbrev pub AllZero : List ℕ → Type 0
+AllZero [] = Unit
+AllZero (x ∷ rest) = (x ≡ 0) × AllZero rest
+
+-- A word holds a number below 2^64: its first 24 bytes are zero. Only such a word may be an offset
+-- or a length.
+abbrev pub IsU64 : List ℕ → Type 0
+IsU64 w = AllZero (take 24 w)
+
+-- The value that a word holds as an offset or a length: its last 8 bytes, big-endian.
+abbrev pub low64 : List ℕ → ℕ
+low64 w = be (drop 24 w)
+
+-- An element of a sequence that starts at `base` has its head at `head`, and the head lies inside
+-- the payload. Tuples, fixed arrays and dynamic arrays all decode through this fact.
+abbrev pub HeadInside : ℕ → ℕ → ℕ → ℕ → Type 0
+HeadInside base head size len = (base ≤ head) × Fits head size len
+
+-- A dynamic element's tail starts at its sequence's base plus its offset, inside the payload.
+abbrev pub TailInside : ℕ → ℕ → ℕ → Type 0
+TailInside base offset len = base + offset ≤ len

@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# The decoder library, from this package's src/, specs/, lemmas/ and proofs/. Building it proves
+# every contract in src/.
+#
+# The oracle is a second crate, so it has a package of its own, //oracle, since a Rattle rule takes
+# its whole package's src/, specs/ and proofs/.
+rattle_library(
+    name = "evm_abi_rt",
+    deps = ["@rattle//library/std"],
+)
+
+alias(
+    name = "evm_abi_oracle",
+    actual = "//oracle:evm_abi_oracle",
+)
+
+# Runs the proved oracle on every golden vector.
+sh_test(
+    name = "vectors",
+    srcs = ["tools/run_vectors.sh"],
+    args = [
+        "$(rootpath //oracle:evm_abi_oracle)",
+        "vectors",
+    ],
+    data = ["//oracle:evm_abi_oracle"] + glob(["vectors/**"]),
+)

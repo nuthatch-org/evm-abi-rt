@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! A clean-room decoder for the Solidity contract ABI and for EVM event logs.
+//!
+//! Every function in this crate is total: it never panics, never reads out of bounds, never lets
+//! an offset or a length wrap, and returns on every input, including malformed, truncated,
+//! cyclic and overlapping offsets. Malformed input is an [`Error`] with a stable [`Code`], never a
+//! panic.
+//!
+//! The decoder streams its output into a [`Sink`] as canonical text (see `README.md`), so it never
+//! builds a recursive value tree, and the recursion that it does have follows the *type
+//! descriptor*, which is bounded by [`types::MAX_DEPTH`], and never the bytes of the payload.
+//!
+//! - [`types`] reads compact type descriptors, and computes each type's head size.
+//! - [`word`] reads 32-byte words, offsets and lengths, and checks their padding.
+//! - [`decode`] is the head/tail decoder for parameter lists.
+//! - [`event`] splits an event log into its indexed topics and its ABI-encoded data.
+//! - [`render`] writes the canonical text, and [`utf8`] validates strings.
+
+#![total]
+#![targets("x86_64-linux")]
+
+pub mod decode;
+pub mod error;
+pub mod event;
+pub mod render;
+pub mod types;
+pub mod utf8;
+pub mod word;
+
+pub use decode::decode_params;
+pub use error::{Code, Error};
+pub use event::decode_event;
+pub use render::Sink;

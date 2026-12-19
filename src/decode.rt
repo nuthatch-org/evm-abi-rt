@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The head/tail decoder.
+//!
+//! An encoding of a sequence (a tuple, a fixed array or the elements of a dynamic array) starts at
+//! its *base*. Its elements' heads follow one another from there, each taking its type's head size.
+//! A static element is encoded in place in its head. A dynamic element's head is an offset, which
+//! is relative to the sequence's base, and the element's encoding (its *tail*) starts there.
+//!
+//! Every position below is checked against the data's length before it is used, every offset and
+//! length is refused before it can wrap, and every recursive call spends a unit of `fuel`, so
+//! decoding returns on every input. A cyclic or overlapping offset can only make the decoder read
+//! the same bytes twice, never loop, and the sink's budget bounds the work that it can force.
+
+use crate::error::{Code, Error, fail};
+use crate::render::{Sink, budget_for};
+use crate::types::{
+    ADDRESS, ARRAY, BOOL, BYTES, FIXED_ARRAY, FIXED_BYTES, FUNCTION, INT, MAX_DEPTH, STRING, Shape,
+    TUPLE, UINT, fixed_count, shape, tag, width,
+};
+use crate::utf8;
+use crate::word::{WORD, load, negate, offset, ones, padding, prefix, zeros};
+
+/// Decodes a parameter list: the encoding of a tuple whose descriptor is `ty`, as in a function's
+/// calldata after its selector, its return data, or an event's data. `ty` must be one whole tuple
+/// descriptor, `12 00` for an empty list. Bytes after the encoding are ignored, as Solidity does.
+///
+/// On success the result is the canonical text of the tuple, such as `(u256:0x1,bool:true)`.
+pub fn decode_params(ty: &[u8], data: &[u8], strict: bool) -> Result<Vec<u8>, Error> {
+    let mut sink = Sink::new(budget_for(data.len()));
+    match params_into(&mut sink, ty, data, strict) {
+        Ok(()) => {
+            let Sink { out, budget: _ } = sink;
+            Ok(out)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn params_into(sink: &mut Sink, ty: &[u8], data: &[u8], strict: bool) -> Result<(), Error> {
+    if tag(ty, 0)? != TUPLE {
+        return fail(Code::Type, 0);
+    }
+    if tag(ty, 1)? == 0 {
+        if ty.len() != 2 {
+            return fail(Code::Type, 2);
+        }
+        sink.text(b"()");
+        return Ok(());
+    }
+    let form = shape(ty, 0, MAX_DEPTH)?;
+    if form.end != ty.len() {
+        return fail(Code::Type, form.end);
+    }
+    value(sink, data, 0, ty, 0, strict, MAX_DEPTH)?;
+    Ok(())
+}
+
+/// Decodes the value of the type at `at` whose encoding starts at `pos`: the value itself for a
+/// static type, and its tail for a dynamic one. Returns where the type's descriptor ends.
+pub fn value(sink: &mut Sink, data: &[u8], pos: usize, ty: &[u8], at: usize, strict: bool, fuel: u8) -> Result<usize, Error>
+    requires { pos ≤ length data.now }
+    ensures { elim result [ Ok end ↦ (at < end) × (end ≤ length ty.now) | Err _ ↦ ⊤ ] }
+{
+    if fuel == 0 {
+        return fail(Code::DepthExceeded, at);
+    }
+    let kind = tag(ty, at)?;
+    if kind == BYTES || kind == STRING {
+        bytes_value(sink, data, pos, kind == STRING, strict)?;
+        return Ok(at + 1);
+    }
+    if kind == ARRAY {
+        // A length word, and then the elements as a sequence whose base is just after it.
+        let w = load(data, pos, Code::TruncatedTail)?;
+        let count = prefix(w, pos)?;
+        let element = shape(ty, at + 1, fuel - 1)?;
+        sink.charge(1, pos)?;
+        sink.byte(b'[');
+        same(sink, data, pos + WORD, count, Code::LengthOutOfBounds, ty, at + 1, element, strict, fuel - 1)?;
+        sink.byte(b']');
+        return Ok(element.end);
+    }
+    if kind == FIXED_ARRAY {
+        let count = fixed_count(ty, at)?;
+        let element = shape(ty, at + 3, fuel - 1)?;
+        sink.charge(1, pos)?;
+        sink.byte(b'[');
+        same(sink, data, pos, count as u64, Code::TruncatedHead, ty, at + 3, element, strict, fuel - 1)?;
+        sink.byte(b']');
+        return Ok(element.end);
+    }
+    if kind == TUPLE {
+        sink.charge(1, pos)?;
+        sink.byte(b'(');
+        let end = fields(sink, data, pos, ty, at, strict, fuel - 1)?;
+        sink.byte(b')');
+        return Ok(end);
+    }
+    scalar(sink, data, pos, ty, at, kind, strict)
+}
+
+/// Decodes `count` elements of the type at `at`, a sequence that starts at `base`. Refuses with
+/// `too_long` if their heads can't fit in the data, before decoding any of them, so the loop runs
+/// at most `(length data - base) / 32` times whatever the count word said.
+fn same(
+    sink: &mut Sink,
+    data: &[u8],
+    base: usize,
+    count: u64,
+    too_long: Code,
+    ty: &[u8],
+    at: usize,
+    form: Shape,
+    strict: bool,
+    fuel: u8,
+) -> Result<(), Error>
+    requires { (base ≤ length data.now) × (32 ≤ form.head) × (form.head ≤ specs.HEAD_CAP) }
+{
+    let room = (data.len() - base) as u64;
+    if count > room / form.head {
+        return fail(too_long, base);
+    }
+    let mut index: u64 = 0;
+    let mut head = base;
+    while index < count {
+        if index > 0 {
+            sink.byte(b',');
+        }
+        element(sink, data, base, head, ty, at, form, strict, fuel)?;
+        head += form.head as usize;
+        index += 1;
+    }
+    Ok(())
+}
+
+/// Decodes the fields of the tuple whose tag is at `at`, a sequence that starts at `base`. Returns
+/// where the tuple's descriptor ends.
+fn fields(sink: &mut Sink, data: &[u8], base: usize, ty: &[u8], at: usize, strict: bool, fuel: u8) -> Result<usize, Error>
+    requires { (base ≤ length data.now) × (at < length ty.now) }
+    ensures { elim result [ Ok end ↦ (at < end) × (end ≤ length ty.now) | Err _ ↦ ⊤ ] }
+{
+    let count = tag(ty, at + 1)?;
+    if count == 0 {
+        return fail(Code::Type, at + 1);
+    }
+    let mut field = at + 2;
+    let mut seen: u8 = 0;
+    let mut head = base;
+    while seen < count {
+        if seen > 0 {
+            sink.byte(b',');
+        }
+        let form = shape(ty, field, fuel)?;
+        element(sink, data, base, head, ty, field, form, strict, fuel)?;
+        head += form.head as usize;
+        field = form.end;
+        seen += 1;
+    }
+    Ok(field)
+}
+
+/// Decodes one element of a sequence that starts at `base`, whose head is at `head`. Its whole head
+/// lies in the data if this returns.
+pub fn element(
+    sink: &mut Sink,
+    data: &[u8],
+    base: usize,
+    head: usize,
+    ty: &[u8],
+    at: usize,
+    form: Shape,
+    strict: bool,
+    fuel: u8,
+) -> Result<(), Error>
+    requires { (base ≤ head) × (head ≤ length data.now) }
+    ensures { elim result [ Ok _ ↦ specs.HeadInside base head form.head (length data.now) | Err _ ↦ ⊤ ] }
+{
+    if form.head > (data.len() - head) as u64 {
+        return fail(Code::TruncatedHead, head);
+    }
+    if !form.dynamic {
+        let _end = value(sink, data, head, ty, at, strict, fuel)?;
+        return Ok(());
+    }
+    let w = load(data, head, Code::TruncatedHead)?;
+    let distance = offset(w, head, strict)?;
+    if distance > (data.len() - base) as u64 {
+        return fail(Code::OffsetOutOfBounds, head);
+    }
+    let _end = value(sink, data, base + distance as usize, ty, at, strict, fuel)?;
+    Ok(())
+}
+
+/// Decodes `bytes` or, if `text`, `string`: a length word at `pos`, then that many bytes, then
+/// zeros up to a word boundary.
+fn bytes_value(sink: &mut Sink, data: &[u8], pos: usize, text: bool, strict: bool) -> Result<(), Error>
+    requires { pos ≤ length data.now }
+{
+    let w = load(data, pos, Code::TruncatedTail)?;
+    let size = prefix(w, pos)?;
+    let start = pos + WORD;
+    if size > (data.len() - start) as u64 {
+        return fail(Code::LengthOutOfBounds, pos);
+    }
+    let end = start + size as usize;
+    if strict {
+        let pad = padding(size as usize);
+        if pad > data.len() - end {
+            return fail(Code::TruncatedTail, end);
+        }
+        if !zeros(data, end, end + pad) {
+            return fail(Code::DirtyPadding, end);
+        }
+    }
+    let contents = &data[start..end];
+    if text && !utf8::valid(contents) {
+        return fail(Code::InvalidUtf8, start);
+    }
+    sink.charge(size + 1, pos)?;
+    if text {
+        sink.text(b"string:0x");
+    } else {
+        sink.text(b"bytes:0x");
+    }
+    sink.hex(contents);
+    Ok(())
+}
+
+/// Decodes a one-word value of kind `kind`, whose tag is at `at`, from the word at `pos`.
+fn scalar(sink: &mut Sink, data: &[u8], pos: usize, ty: &[u8], at: usize, kind: u8, strict: bool) -> Result<usize, Error>
+    requires { at < length ty.now }
+    ensures { elim result [ Ok end ↦ (at < end) × (end ≤ length ty.now) | Err _ ↦ ⊤ ] }
+{
+    let w = load(data, pos, Code::TruncatedHead)?;
+    if kind == BOOL {
+        // Only 0 and 1 are booleans, in either mode.
+        if !zeros(w, 0, 31) || w[31] > 1 {
+            return fail(Code::InvalidBool, pos);
+        }
+        sink.charge(1, pos)?;
+        if w[31] == 1 {
+            sink.text(b"bool:true");
+        } else {
+            sink.text(b"bool:false");
+        }
+        return Ok(at + 1);
+    }
+    if kind == ADDRESS {
+        // Right-aligned: 12 bytes of padding, then 20 of address.
+        if strict && !zeros(w, 0, 12) {
+            return fail(Code::DirtyPadding, pos);
+        }
+        sink.charge(1, pos)?;
+        sink.text(b"address:0x");
+        sink.hex(w.split_at(12).1);
+        return Ok(at + 1);
+    }
+    if kind == FUNCTION {
+        // Left-aligned: 20 bytes of address and 4 of selector, then 8 bytes of padding.
+        if strict && !zeros(w, 24, 32) {
+            return fail(Code::DirtyPadding, pos);
+        }
+        sink.charge(1, pos)?;
+        sink.text(b"function:0x");
+        sink.hex(w.split_at(24).0);
+        return Ok(at + 1);
+    }
+    let n = width(ty, at)?;
+    if kind == FIXED_BYTES {
+        // Left-aligned: n bytes, then zeros.
+        if strict && !zeros(w, n, WORD) {
+            return fail(Code::DirtyPadding, pos);
+        }
+        sink.charge(1, pos)?;
+        sink.text(b"bytes");
+        sink.decimal(n as u64);
+        sink.text(b":0x");
+        sink.hex(w.split_at(n).0);
+        return Ok(at + 2);
+    }
+    if kind == UINT {
+        // Right-aligned: zeros, then n bytes. Lenient mode reports the whole word.
+        if strict && !zeros(w, 0, WORD - n) {
+            return fail(Code::DirtyPadding, pos);
+        }
+        sink.charge(1, pos)?;
+        sink.byte(b'u');
+        sink.decimal(8 * n as u64);
+        sink.byte(b':');
+        sink.quantity(w);
+        return Ok(at + 2);
+    }
+    if kind == INT {
+        // Right-aligned and sign-extended: the top 32 - n bytes repeat the sign of the low n bytes.
+        // Lenient mode reads the whole word as a two's complement number.
+        if strict {
+            let filled = if w[WORD - n] >= 0x80 { ones(w, 0, WORD - n) } else { zeros(w, 0, WORD - n) };
+            if !filled {
+                return fail(Code::DirtyPadding, pos);
+            }
+        }
+        sink.charge(1, pos)?;
+        sink.byte(b'i');
+        sink.decimal(8 * n as u64);
+        sink.byte(b':');
+        if w[0] >= 0x80 {
+            sink.byte(b'-');
+            let magnitude = negate(w);
+            sink.quantity(&magnitude);
+        } else {
+            sink.quantity(w);
+        }
+        return Ok(at + 2);
+    }
+    fail(Code::Type, at)
+}

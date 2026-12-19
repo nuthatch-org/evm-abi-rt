@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The stdin/stdout oracle. It calls no foreign code, so its verdict covers the whole executable.
+rattle_binary(
+    name = "evm_abi_oracle",
+    deps = [
+        "//:evm_abi_rt",
+        "@rattle//library/std",
+    ],
+)
+
+# The same proved source as a release build. A second rule needs a name with a dot.
+rattle_binary(
+    name = "evm_abi_oracle.o3",
+    o3 = True,
+    deps = [
+        "//:evm_abi_rt",
+        "@rattle//library/std",
+    ],
+)

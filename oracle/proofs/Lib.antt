@@ -1,0 +1,4 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+
+-- The oracle's goals are framing bounds, which follow from the check just before each read.
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

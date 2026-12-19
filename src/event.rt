@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Event logs.
+//!
+//! A log has up to four 32-byte topics and some data. A non-anonymous event's first topic is the
+//! keccak-256 hash of its signature, which this decoder reports and doesn't check. The indexed
+//! parameters fill the remaining topics in order: a value type (`uintN`, `intN`, `address`,
+//! `bool`, `bytesN`, `function`) is stored as its ABI-encoded word, and any other type (`bytes`,
+//! `string`, arrays and tuples) as the keccak-256 hash of its encoding, which can't be inverted
+//! and is reported as it is. The non-indexed parameters are ABI-encoded together, as one tuple,
+//! in the data.
+//!
+//! An event descriptor is a byte string: `anonymous` (0 or 1), the parameter count (0..=255),
+//! then for each parameter, in declaration order, `indexed` (0 or 1) and its type descriptor.
+
+use crate::decode::{element, value};
+use crate::error::{Code, Error, fail};
+use crate::render::{Sink, budget_for};
+use crate::types::{MAX_DEPTH, is_value_type, shape, tag};
+use crate::word::{WORD, load};
+
+/// The most topics a log can have.
+pub const MAX_TOPICS: usize = 4;
+
+/// Decodes an event log against its descriptor. `topics` is the log's topics, concatenated.
+///
+/// On success the result is `sig:0x<topic 0> (<parameters>)`, or `anonymous (<parameters>)`, with
+/// the parameters in declaration order, indexed or not. An indexed parameter that is stored as a
+/// hash is `topic:0x<hash>`. A refusal inside a topic gives the offset within that topic.
+pub fn decode_event(desc: &[u8], topics: &[u8], data: &[u8], strict: bool) -> Result<Vec<u8>, Error> {
+    let size = if data.len() > usize::MAX - topics.len() { usize::MAX } else { data.len() + topics.len() };
+    let mut sink = Sink::new(budget_for(size));
+    match event_into(&mut sink, desc, topics, data, strict) {
+        Ok(()) => {
+            let Sink { out, budget: _ } = sink;
+            Ok(out)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn event_into(sink: &mut Sink, desc: &[u8], topics: &[u8], data: &[u8], strict: bool) -> Result<(), Error> {
+    if topics.len() % WORD != 0 || topics.len() > MAX_TOPICS * WORD {
+        return fail(Code::Frame, 0);
+    }
+    let topic_count = topics.len() / WORD;
+    let anonymous = tag(desc, 0)?;
+    if anonymous > 1 {
+        return fail(Code::Type, 0);
+    }
+    let count = tag(desc, 1)?;
+
+    // First, check every parameter's descriptor, and count the indexed ones.
+    let mut at = 2;
+    let mut seen: u8 = 0;
+    let mut indexed: usize = 0;
+    while seen < count {
+        let flag = tag(desc, at)?;
+        if flag > 1 {
+            return fail(Code::Type, at);
+        }
+        let form = shape(desc, at + 1, MAX_DEPTH)?;
+        if flag == 1 {
+            indexed += 1;
+        }
+        at = form.end;
+        seen += 1;
+    }
+    if at != desc.len() {
+        return fail(Code::Type, at);
+    }
+    let signature: usize = if anonymous == 1 { 0 } else { 1 };
+    if indexed > MAX_TOPICS || topic_count != indexed + signature {
+        return fail(Code::TopicCount, 0);
+    }
+
+    // Then decode them in declaration order, taking indexed ones from the topics and the others
+    // from the data's head, one after another.
+    let mut topic = 0;
+    if anonymous == 1 {
+        sink.text(b"anonymous (");
+    } else {
+        let hash = load(topics, 0, Code::TopicCount)?;
+        sink.text(b"sig:0x");
+        sink.hex(hash);
+        sink.text(b" (");
+        topic = WORD;
+    }
+    let mut param = 2;
+    let mut done: u8 = 0;
+    let mut head = 0;
+    while done < count {
+        if done > 0 {
+            sink.byte(b',');
+        }
+        let flag = tag(desc, param)?;
+        let form = shape(desc, param + 1, MAX_DEPTH)?;
+        let kind = tag(desc, param + 1)?;
+        if flag == 1 {
+            let word = load(topics, topic, Code::TopicCount)?;
+            if is_value_type(kind) {
+                let _end = value(sink, word, 0, desc, param + 1, strict, MAX_DEPTH)?;
+            } else {
+                sink.charge(1, topic)?;
+                sink.text(b"topic:0x");
+                sink.hex(word);
+            }
+            topic += WORD;
+        } else {
+            element(sink, data, 0, head, desc, param + 1, form, strict, MAX_DEPTH)?;
+            head += form.head as usize;
+        }
+        param = form.end;
+        done += 1;
+    }
+    sink.byte(b')');
+    Ok(())
+}

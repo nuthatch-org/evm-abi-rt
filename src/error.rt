@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Structured decode errors. Each has a stable number and name, which the oracle prints, so a
+//! differential test can compare refusals as well as values.
+
+/// Why an input was refused.
+#[derive(Clone, Copy)]
+pub enum Code {
+    /// The request frame itself is malformed: bad magic, version, flags, counts or trailing bytes.
+    Frame,
+    /// The type descriptor is malformed: an unknown tag, a bad width, an empty tuple or array, or
+    /// bytes left over.
+    Type,
+    /// A head slot (a static value or a dynamic value's offset) runs past the end of the data.
+    TruncatedHead,
+    /// A dynamic value's length prefix, or the padding after its contents, runs past the end.
+    TruncatedTail,
+    /// An offset word doesn't fit in 64 bits.
+    OffsetOverflow,
+    /// An offset points past the end of the data.
+    OffsetOutOfBounds,
+    /// Strict mode: an offset isn't a multiple of 32.
+    MisalignedOffset,
+    /// A length prefix doesn't fit in 64 bits.
+    LengthOverflow,
+    /// A length prefix claims more bytes, or more elements, than the data holds.
+    LengthOutOfBounds,
+    /// A `bool` word that is neither 0 nor 1.
+    InvalidBool,
+    /// Strict mode: padding bits that should be zero (or a sign extension) aren't.
+    DirtyPadding,
+    /// A `string` whose contents aren't UTF-8.
+    InvalidUtf8,
+    /// The type descriptor nests deeper than `types::MAX_DEPTH`.
+    DepthExceeded,
+    /// An event log's topic count doesn't match its indexed parameters.
+    TopicCount,
+    /// Decoding would do more work than the input's budget, as overlapping offsets can force.
+    BudgetExceeded,
+}
+
+impl Code {
+    /// The code's stable number.
+    pub fn number(self) -> u8
+        ensures { (1 ≤ result) × (result ≤ 15) }
+    {
+        match self {
+            Code::Frame => 1,
+            Code::Type => 2,
+            Code::TruncatedHead => 3,
+            Code::TruncatedTail => 4,
+            Code::OffsetOverflow => 5,
+            Code::OffsetOutOfBounds => 6,
+            Code::MisalignedOffset => 7,
+            Code::LengthOverflow => 8,
+            Code::LengthOutOfBounds => 9,
+            Code::InvalidBool => 10,
+            Code::DirtyPadding => 11,
+            Code::InvalidUtf8 => 12,
+            Code::DepthExceeded => 13,
+            Code::TopicCount => 14,
+            Code::BudgetExceeded => 15,
+        }
+    }
+
+    /// The code's stable name.
+    pub fn name(self) -> &'static [u8] {
+        match self {
+            Code::Frame => b"frame",
+            Code::Type => b"type",
+            Code::TruncatedHead => b"truncated_head",
+            Code::TruncatedTail => b"truncated_tail",
+            Code::OffsetOverflow => b"offset_overflow",
+            Code::OffsetOutOfBounds => b"offset_out_of_bounds",
+            Code::MisalignedOffset => b"misaligned_offset",
+            Code::LengthOverflow => b"length_overflow",
+            Code::LengthOutOfBounds => b"length_out_of_bounds",
+            Code::InvalidBool => b"invalid_bool",
+            Code::DirtyPadding => b"dirty_padding",
+            Code::InvalidUtf8 => b"invalid_utf8",
+            Code::DepthExceeded => b"depth_exceeded",
+            Code::TopicCount => b"topic_count",
+            Code::BudgetExceeded => b"budget_exceeded",
+        }
+    }
+
+    /// Whether the code is about the frame rather than the ABI payload.
+    pub fn is_frame(self) -> bool {
+        match self {
+            Code::Frame => true,
+            _ => false,
+        }
+    }
+}
+
+/// A refusal, and the byte offset that it is about. The offset is into the data for payload
+/// errors, into the descriptor for `Type` and `DepthExceeded`, and into the frame for `Frame`.
+#[derive(Clone, Copy)]
+pub struct Error {
+    pub code: Code,
+    pub at: usize,
+}
+
+/// Refuses the input with `code` at `at`.
+pub fn fail<T>(code: Code, at: usize) -> Result<T, Error> {
+    Err(Error { code, at })
+}

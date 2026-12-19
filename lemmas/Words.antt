@@ -1,0 +1,26 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+
+-- Facts about words and big-endian numbers that the decoder's proofs share.
+
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.evm_abi_rt.specs.Abi use be_from
+from native.List use drop, length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Reading one more byte multiplies the accumulator by 256 and adds the byte.
+pub be_snoc : (acc : ℕ) (bytes : List ℕ) (x : ℕ) → be_from acc (bytes ++ [ x ]) ≡ be_from acc bytes * 256 + x
+be_snoc acc [] x = refl
+be_snoc acc (y ∷ rest) x = be_snoc (acc * 256 + y) rest x
+
+-- An accumulator below 2^56 that takes one more byte stays below 2^64. This is the arithmetic
+-- that `word::low64` relies on, and it is linear in the accumulator.
+pub one_more_byte : (acc x : ℕ) → acc ≤ 72057594037927935 → x < 256 → acc * 256 + x < 18446744073709551616
+one_more_byte acc x small byte = omega
+
+-- Dropping `i` bytes and then one more is dropping `i + 1`, and the first byte left is the `i`th.
+pub drop_step : (i : ℕ) (bytes : List ℕ) (x : ℕ) (rest : List ℕ) → drop i bytes ≡ x ∷ rest → drop (suc i) bytes ≡ rest
+drop_step 0 (y ∷ ys) x rest is = ap (λ it. drop 1 it) is
+drop_step 0 [] x rest is = absurd (cc only is)
+drop_step (suc i) [] x rest is = absurd (cc only is)
+drop_step (suc i) (y ∷ ys) x rest is = drop_step i ys x rest is

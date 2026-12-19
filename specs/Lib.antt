@@ -1,0 +1,8 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+
+-- What a clause sees as `specs`. The definitions are in Abi.antt, and the lemmas that other crates
+-- may import are below Lemmas.antt, as Rattle.evm_abi_rt.specs.Lemmas.NAME.
+
+pub mod Abi
+pub mod Lemmas
+pub from Abi use *

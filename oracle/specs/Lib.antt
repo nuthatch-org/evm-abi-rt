@@ -1,0 +1,10 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+
+-- The oracle's own vocabulary. Its contracts are about framing; everything about decoding is in
+-- evm_abi_rt's specs, which the library's contracts cite.
+
+from Prim.Native.Nat use ℕ
+
+-- The largest frame that the oracle reads: 16 MiB.
+abbrev pub MAX_FRAME : ℕ
+MAX_FRAME = 16777216

@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! UTF-8 validation, as RFC 3629 defines it: no overlong forms, no surrogates, nothing above
+//! U+10FFFF.
+
+/// The number of continuation bytes that follow `lead`, and the range that the first of them must
+/// be in. `None` if `lead` can't start a character.
+fn class(lead: u8) -> Option<(usize, u8, u8)>
+    ensures { elim result [ Some it ↦ (1 ≤ it.0) × (it.0 ≤ 3) | None ↦ ⊤ ] }
+{
+    if lead >= 0xc2 && lead <= 0xdf {
+        return Some((1, 0x80, 0xbf));
+    }
+    if lead == 0xe0 {
+        return Some((2, 0xa0, 0xbf));
+    }
+    if (lead >= 0xe1 && lead <= 0xec) || lead == 0xee || lead == 0xef {
+        return Some((2, 0x80, 0xbf));
+    }
+    if lead == 0xed {
+        // U+D800..U+DFFF are surrogates.
+        return Some((2, 0x80, 0x9f));
+    }
+    if lead == 0xf0 {
+        return Some((3, 0x90, 0xbf));
+    }
+    if lead >= 0xf1 && lead <= 0xf3 {
+        return Some((3, 0x80, 0xbf));
+    }
+    if lead == 0xf4 {
+        // Nothing above U+10FFFF.
+        return Some((3, 0x80, 0x8f));
+    }
+    None
+}
+
+/// Whether `bytes` is UTF-8. Every index is checked against the length before it is read, so a
+/// character cut off at the end is refused, not read past.
+pub fn valid(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while index < bytes.len() {
+        let lead = bytes[index];
+        if lead < 0x80 {
+            index += 1;
+        } else {
+            let (more, low, high) = match class(lead) {
+                Some(it) => it,
+                None => return false,
+            };
+            if more > bytes.len() - index - 1 {
+                return false;
+            }
+            let second = bytes[index + 1];
+            if second < low || second > high {
+                return false;
+            }
+            let mut next = 2;
+            while next <= more {
+                let byte = bytes[index + next];
+                if byte < 0x80 || byte > 0xbf {
+                    return false;
+                }
+                next += 1;
+            }
+            index += more + 1;
+        }
+    }
+    true
+}

@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! `evm_abi_oracle`: a stdin/stdout decoding oracle for Nuthatch's differential tests.
+//!
+//! It reads one binary request frame from standard input until end of file, decodes it with the
+//! proved `evm_abi_rt` library, and writes one line of canonical text to standard output:
+//!
+//! - `ok <decoded>` and exit status 0,
+//! - `err <number> <name> @<offset>` and exit status 1 for a payload that the decoder refuses,
+//! - the same `err` line with exit status 2 for a malformed frame,
+//! - nothing, and exit status 3, if reading or writing fails.
+//!
+//! It makes only `read`, `write` and `exit_group` system calls through `std::io`, and calls no
+//! foreign code, so the verdict on its executable covers all of it. `README.md` documents the
+//! frame.
+
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use evm_abi_rt::render::describe;
+use evm_abi_rt::{Code, Error, decode_event, decode_params};
+use std::io;
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+/// The largest frame that the oracle accepts: 16 MiB.
+const MAX_FRAME: usize = 1 << 24;
+
+const MAGIC: [u8; 4] = [b'E', b'A', b'B', b'I'];
+const VERSION: u8 = 1;
+const KIND_PARAMS: u8 = 1;
+const KIND_EVENT: u8 = 2;
+const FLAG_STRICT: u8 = 1;
+
+/// What went wrong outside the decoder.
+#[derive(Clone, Copy)]
+enum Failure {
+    /// Reading or writing failed.
+    Io,
+    /// The input was longer than `MAX_FRAME`.
+    TooLarge,
+}
+
+/// Reads standard input to its end.
+#[partial]
+#[unconfined]
+fn read_frame() -> Result<Vec<u8>, Failure> {
+    let mut frame = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let count = match io::read(INPUT, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => return Err(Failure::Io),
+        };
+        if count == 0 {
+            return Ok(frame);
+        }
+        if count > MAX_FRAME - frame.len() {
+            return Err(Failure::TooLarge);
+        }
+        frame.extend_from_slice(buffer.split_at(count).0);
+    }
+}
+
+/// A position in the frame, which only moves forward.
+#[derive(Clone, Copy)]
+struct Cursor {
+    at: usize,
+}
+
+/// Takes the next `size` bytes of the frame.
+fn take<'a>(frame: &'a [u8], cursor: &mut Cursor, size: usize) -> Result<&'a [u8], Error>
+    ensures {
+        elim result [
+          | Ok bytes ↦ (length bytes.now ≡ size) × (cursor.new.at ≡ cursor.old.at + size)
+              × (cursor.new.at ≤ length frame.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let at = cursor.at;
+    if at > frame.len() || size > frame.len() - at {
+        return Err(Error { code: Code::Frame, at });
+    }
+    cursor.at = at + size;
+    Ok(&frame[at..at + size])
+}
+
+fn byte(frame: &[u8], cursor: &mut Cursor) -> Result<u8, Error> {
+    let bytes = take(frame, cursor, 1)?;
+    Ok(bytes[0])
+}
+
+fn u16_be(frame: &[u8], cursor: &mut Cursor) -> Result<usize, Error>
+    ensures { elim result [ Ok n ↦ n < 65536 | Err _ ↦ ⊤ ] }
+{
+    let bytes = take(frame, cursor, 2)?;
+    Ok((bytes[0] as usize) * 256 + bytes[1] as usize)
+}
+
+fn u32_be(frame: &[u8], cursor: &mut Cursor) -> Result<usize, Error> {
+    let bytes = take(frame, cursor, 4)?;
+    let mut value: usize = 0;
+    let mut index = 0;
+    while index < 4 {
+        // At most three bytes have been read, so `value` is below 2^24.
+        if value > 0x00ff_ffff {
+            return Err(Error { code: Code::Frame, at: cursor.at });
+        }
+        value = value * 256 + bytes[index] as usize;
+        index += 1;
+    }
+    Ok(value)
+}
+
+/// Parses a frame and decodes it, giving the text after `ok `.
+fn run(frame: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut cursor = Cursor { at: 0 };
+    let magic = take(frame, &mut cursor, 4)?;
+    if magic[0] != MAGIC[0] || magic[1] != MAGIC[1] || magic[2] != MAGIC[2] || magic[3] != MAGIC[3] {
+        return Err(Error { code: Code::Frame, at: 0 });
+    }
+    if byte(frame, &mut cursor)? != VERSION {
+        return Err(Error { code: Code::Frame, at: 4 });
+    }
+    let kind = byte(frame, &mut cursor)?;
+    let flags = byte(frame, &mut cursor)?;
+    if flags & !FLAG_STRICT != 0 {
+        return Err(Error { code: Code::Frame, at: 6 });
+    }
+    let strict = flags & FLAG_STRICT != 0;
+    if byte(frame, &mut cursor)? != 0 {
+        return Err(Error { code: Code::Frame, at: 7 });
+    }
+    let descriptor_size = u16_be(frame, &mut cursor)?;
+    let descriptor = take(frame, &mut cursor, descriptor_size)?;
+    let decoded = if kind == KIND_PARAMS {
+        let data_size = u32_be(frame, &mut cursor)?;
+        let data = take(frame, &mut cursor, data_size)?;
+        finish(frame, cursor)?;
+        decode_params(descriptor, data, strict)?
+    } else if kind == KIND_EVENT {
+        let topic_count = byte(frame, &mut cursor)? as usize;
+        if topic_count > 4 {
+            return Err(Error { code: Code::Frame, at: cursor.at });
+        }
+        let topics = take(frame, &mut cursor, topic_count * 32)?;
+        let data_size = u32_be(frame, &mut cursor)?;
+        let data = take(frame, &mut cursor, data_size)?;
+        finish(frame, cursor)?;
+        decode_event(descriptor, topics, data, strict)?
+    } else {
+        return Err(Error { code: Code::Frame, at: 5 });
+    };
+    Ok(decoded)
+}
+
+/// Refuses bytes after the frame.
+fn finish(frame: &[u8], cursor: Cursor) -> Result<(), Error> {
+    if cursor.at != frame.len() {
+        return Err(Error { code: Code::Frame, at: cursor.at });
+    }
+    Ok(())
+}
+
+/// Writes all of `bytes` to standard output.
+#[partial]
+#[unconfined]
+fn emit(bytes: &[u8]) -> Result<(), Failure> {
+    match io::write_all(OUTPUT, bytes) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Failure::Io),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    let frame = match read_frame() {
+        Ok(frame) => frame,
+        Err(Failure::TooLarge) => {
+            let mut line = describe(Error { code: Code::Frame, at: MAX_FRAME });
+            line.push(b'\n');
+            return match emit(line.as_slice()) {
+                Ok(()) => 2,
+                Err(_) => 3,
+            };
+        }
+        Err(Failure::Io) => return 3,
+    };
+    let (mut line, status) = match run(frame.as_slice()) {
+        Ok(decoded) => {
+            let mut line = Vec::new();
+            line.extend_from_slice(b"ok ");
+            line.extend_from_slice(decoded.as_slice());
+            (line, 0)
+        }
+        Err(error) => {
+            let status = if error.code.is_frame() { 2 } else { 1 };
+            (describe(error), status)
+        }
+    };
+    line.push(b'\n');
+    match emit(line.as_slice()) {
+        Ok(()) => status,
+        Err(_) => 3,
+    }
+}

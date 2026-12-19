@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! 32-byte words: reading them from untrusted bytes, turning offset and length words into
+//! numbers that can't wrap, and checking padding.
+
+use crate::error::{Code, Error, fail};
+
+/// The ABI's unit, in bytes.
+pub const WORD: usize = 32;
+
+/// The 32-byte word at `pos`, or `code` at `pos` if fewer than 32 bytes are left.
+pub fn load<'a>(data: &'a [u8], pos: usize, code: Code) -> Result<&'a [u8], Error>
+    ensures {
+        elim result [
+          | Ok w ↦ specs.Fits pos 32 (length data.now) × (w.now ≡ specs.word_at data.now pos) × (length w.now ≡ 32)
+          | Err _ ↦ length data.now < pos + 32
+        ]
+    }
+{
+    if pos > data.len() || data.len() - pos < WORD {
+        return fail(code, pos);
+    }
+    Ok(&data[pos..pos + WORD])
+}
+
+/// Whether the bytes of `w` in `start..end` are all zero.
+pub fn zeros(w: &[u8], start: usize, end: usize) -> bool
+    requires { (start ≤ end) × (end ≤ length w.now) }
+    ensures { result ≡ true → specs.AllZero (take (end - start) (drop start w.now)) }
+{
+    let mut index = start;
+    while index < end {
+        if w[index] != 0 {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Whether the bytes of `w` in `start..end` are all `0xff`.
+pub fn ones(w: &[u8], start: usize, end: usize) -> bool
+    requires { (start ≤ end) × (end ≤ length w.now) }
+{
+    let mut index = start;
+    while index < end {
+        if w[index] != 0xff {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// The number that a word holds, if it fits in 64 bits.
+pub fn low64(w: &[u8]) -> Option<u64>
+    requires { length w.now ≡ 32 }
+    ensures {
+        elim result [
+          | Some n ↦ specs.IsU64 w.now × (n ≡ specs.low64 w.now) × (n ≤ specs.U64_MAX)
+          | None ↦ ⊤
+        ]
+    }
+{
+    if !zeros(w, 0, 24) {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut index = 24;
+    while index < WORD {
+        // The first 24 bytes are zero, so this never triggers: at most 7 bytes have been read.
+        // It keeps the multiplication's overflow goal linear.
+        if value > 0x00ff_ffff_ffff_ffff {
+            return None;
+        }
+        value = value * 256 + w[index] as u64;
+        index += 1;
+    }
+    Some(value)
+}
+
+/// An offset word at `pos`, which must fit in 64 bits and, in strict mode, be word-aligned.
+pub fn offset(w: &[u8], pos: usize, strict: bool) -> Result<u64, Error>
+    requires { length w.now ≡ 32 }
+    ensures {
+        elim result [
+          | Ok n ↦ (n ≡ specs.low64 w.now) × (n ≤ specs.U64_MAX) × (strict ≡ true → specs.Aligned n)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    match low64(w) {
+        Some(value) => {
+            if strict && value % 32 != 0 {
+                return fail(Code::MisalignedOffset, pos);
+            }
+            Ok(value)
+        }
+        None => fail(Code::OffsetOverflow, pos),
+    }
+}
+
+/// A length word at `pos`, which must fit in 64 bits.
+pub fn prefix(w: &[u8], pos: usize) -> Result<u64, Error>
+    requires { length w.now ≡ 32 }
+    ensures {
+        elim result [
+          | Ok n ↦ (n ≡ specs.low64 w.now) × (n ≤ specs.U64_MAX)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    match low64(w) {
+        Some(value) => Ok(value),
+        None => fail(Code::LengthOverflow, pos),
+    }
+}
+
+/// The number of zero bytes that pad `size` bytes up to a whole number of words.
+pub fn padding(size: usize) -> usize
+    ensures { (result ≡ specs.padding size) × (result < 32) }
+{
+    (WORD - size % WORD) % WORD
+}
+
+/// The two's complement negation of a 32-byte word, for printing a negative number's magnitude.
+pub fn negate(w: &[u8]) -> [u8; 32]
+    requires { length w.now ≡ 32 }
+{
+    let mut out = [0u8; 32];
+    let mut carry: u16 = 1;
+    let mut index = WORD;
+    while index > 0 {
+        index -= 1;
+        let sum = (!w[index]) as u16 + carry;
+        out[index] = (sum % 256) as u8;
+        carry = sum / 256;
+    }
+    out
+}

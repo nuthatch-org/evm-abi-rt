@@ -1,0 +1,19 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+
+-- The oracle is `#![never_panics]` but not total, since reading standard input may block, so its
+-- loops need invariants for their bounds and no measures.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌≤◌
+from Rattle.evm_abi_oracle.crate.given use read_frame-given, u32_be-given
+from Rattle.evm_abi_oracle.specs use MAX_FRAME
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub read_frame {𝓁} : read_frame-given {𝓁, _}
+read_frame = record { loop-count = λ now. (length now.frame ≤ MAX_FRAME) × (length now.buffer ≡ 4096) }
+
+abbrev pub u32_be {𝓁} : u32_be-given {𝓁, _}
+u32_be = record { loop-index = λ now. (now.index ≤ 4) × (length now.bytes.now ≡ 4) }
