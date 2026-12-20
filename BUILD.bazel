@@ -18,7 +18,8 @@ alias(
     actual = "//oracle:evm_abi_oracle",
 )
 
-# Runs the proved oracle on every golden vector.
+# Runs the proved oracle on every golden vector. The test isn't called `vectors`, since its
+# executable would then hide the vectors/ folder in its own runfiles.
 sh_test(
     name = "vectors_test",
     srcs = ["tools/run_vectors.sh"],
@@ -27,4 +28,15 @@ sh_test(
         "vectors",
     ],
     data = ["//oracle:evm_abi_oracle"] + glob(["vectors/**"]),
+)
+
+# The same vectors through the release build.
+sh_test(
+    name = "vectors_o3_test",
+    srcs = ["tools/run_vectors.sh"],
+    args = [
+        "$(rootpath //oracle:evm_abi_oracle.o3)",
+        "vectors",
+    ],
+    data = ["//oracle:evm_abi_oracle.o3"] + glob(["vectors/**"]),
 )

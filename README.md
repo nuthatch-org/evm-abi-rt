@@ -13,12 +13,11 @@ oracle that reads stdin and writes stdout, for differential testing of
 - **`vectors/`** holds 59 golden vectors: real-world event logs, dynamic and nested types, and
   adversarial payloads, each with the exact line and exit status that the oracle must produce.
 
-> **Status (v0.1.0).** The code, contracts, specs, loop invariants, measures and Bazel targets are
-> complete, but **nothing here has been compiled or proved yet**. Rattle's compiler was still
-> bootstrapping when this was written, so read every "proved" below as "what the build will prove
-> once it passes". The golden vectors *are* checked: they agree with an independent Python encoder
-> and with a line-by-line Python model of the decoder (`tools/abi_vectors.py`). See
-> [Proof status](#proof-status) for what is likely to need work on the first build.
+> **Status.** `bazel build //...` compiles both crates and proves every contract in `src/`,
+> `specs/`, `lemmas/`, `proofs/` and `oracle/` with Rattle's prover, with no axioms, and the oracle
+> passes all 59 golden vectors (`bazel test //...`). The vectors also agree with an independent
+> Python encoder and with a line-by-line Python model of the decoder (`tools/abi_vectors.py`). See
+> [Proof status](#proof-status) for which goals are answered by hand.
 
 ## Architecture
 
@@ -60,7 +59,7 @@ units bounds how much a short payload can make the decoder do through overlappin
 ## What is proved
 
 Building runs AnTT over every contract in `src/` and fails unless all of them check (see
-[Proof status](#proof-status) for how far that is today). `specs/Abi.antt` defines the
+[Proof status](#proof-status)). `specs/Abi.antt` defines the
 vocabulary, and the contracts that use it are in the `.rt` files.
 
 | Property | How |
@@ -203,18 +202,26 @@ values into its narrower `U64`/`I64` storage after decoding. Both modes refuse a
 
 ## Building and verifying
 
-This needs Rattle's compiler, built by its `bootstrap.sh` in `../rattle/rattle`, and the Bazel
-version in `.bazelversion`. `MODULE.bazel` finds Rattle with `local_path_override`, as Rattle's
-`tests/outside` does, so this repository has to sit beside the `rattle` checkout, or you edit that
-path and the one in `.bazelrc`.
+This needs Rattle's compiler, built by its `bootstrap.sh` (so that `build/rattle` exists in the
+Rattle checkout), and the Bazel version in `.bazelversion`. `MODULE.bazel` finds Rattle with
+`local_path_override`, as Rattle's `tests/outside` does, at `../rattle/rattle`. If this repository
+sits beside the `rattle` checkout, plain `bazel` commands work. If it doesn't, leave `MODULE.bazel`
+alone and pass the checkout's path on every command instead:
 
 ```sh
-bazel build //...                         # compile, and prove every contract of both crates
-bazel test //:vectors                     # run the proved oracle on every golden vector
-bazel build //oracle:evm_abi_oracle.o3    # an optimized build of the same proved source
-bazel run //:evm_abi_rt.dev               # recheck only what changed while editing proofs
-bazel run //:evm_abi_rt.dev -- --only decode-   # just the decoder's functions
+RATTLE=--override_module=rattle=/path/to/rattle/rattle   # omit if ../rattle/rattle exists
+
+bazel build //... $RATTLE                       # compile, and prove every contract of both crates
+bazel test //... $RATTLE                        # the golden vectors, through both oracle builds
+bazel test //:vectors_test $RATTLE              # just the proved debug oracle
+bazel build //oracle:evm_abi_oracle.o3 $RATTLE  # an optimized build of the same proved source
+bazel run //:evm_abi_rt.dev $RATTLE             # recheck only what changed while editing proofs
+bazel run //:evm_abi_rt.dev $RATTLE -- --only decode-   # just the decoder's functions
 ```
+
+The first build also checks Rattle's own `core` and `std`, which takes a few minutes; later builds
+only redo what changed. Proofs run inside the Bazel actions (`Checking the contracts of` and
+`Checking the theorem of`), and the build fails if any goal is left open.
 
 A passing build prints nothing about its proofs except axioms, and there should be none.
 `bazel-bin/oracle/evm_abi_oracle` is the verified executable:
@@ -251,46 +258,55 @@ dependencies besides Rattle's `std`.
 shed v0.1 manages one crate per manifest, but this repository has a second one, the oracle, in its
 own Bazel package `oracle/`. So the BUILD files and `MODULE.bazel` are written by hand. Don't run
 `shed sync` here: it would replace `BUILD.bazel` with a library-only one, and drop the oracle alias,
-the `//:vectors` test and the `rules_shell` dependency.
+the vector tests and the `rules_shell` dependency.
 
 ## Proof status
 
-`proofs/Lib.antt` sends every goal to Rattle's default tactic, `auto`. The code is written so that
-most goals are linear facts that follow from a check just before them: each index and subtraction
-is guarded, constant multiplications replace shifts where a value matters, and `low64` has a guard
-that can never fire but keeps its multiplication linear. `proofs/Invariants.antt` gives each loop
-its invariant and measure, and each recursive function its size. These are likely to need work on
-the first build:
+Everything is proved; nothing is admitted, skipped or listed as unproved, and the verdicts list no
+axioms. `proofs/Lib.antt` sends most goals to Rattle's default tactic, `auto`. The code is written
+so that most goals are linear facts that follow from a check just before them: each index and
+subtraction is guarded, constant multiplications replace shifts where a value matters, and `low64`
+has a guard that can never fire but keeps its multiplication linear. `proofs/Invariants.antt` gives
+each loop its invariant and measure, and each recursive function its size.
 
-1. **Names.** Goal and invariant names (`word-low64`, `loop-index`, `render-impl-Sink-hex`, the
-   `render-Sink` and `types-Shape` types in the size signatures) follow the conventions in Rattle's
-   tests. The build prints the exact names of any that differ.
-2. **Hand proofs.** Three functional claims are probably beyond `auto`:
-   - `word::low64`'s `n ≡ specs.low64 w`, from its invariant
-     `be_from value (drop index w) ≡ low64 w`. `lemmas/Words.antt` has `be_snoc` and `drop_step`
-     for this.
-   - `word::zeros`'s `specs.AllZero` result.
-   - `types::times_heads`'s `a ≤ result`.
-   If needed, any of these can be weakened to its bounds-only half without touching safety.
-3. **Hidden parts.** Functions that take `&mut Sink` hold a `Vec<u8>`, and Rattle may ask their
-   answers to take its hidden part.
+The first build needed these changes:
+
+- `error::fail` now promises that it returns `Err`. Without that, no caller could prove its
+  contract on a path that refuses the input.
+- `word::zeros` scans from `end` back to `start`, so that its invariant
+  `AllZero (take (end - index) (drop index w))` grows at the head of the list, the way
+  `specs.AllZero` reads one. It returns the same answer as before.
+- `proofs/Lib.antt` answers five goals by hand, from three small list lemmas (`drop_at`,
+  `drop_cons`, `take_cons`) and the library's `drop-take` and `drop_of_length-le`:
+  `word::load`'s `w ≡ word_at data pos`, `word::zeros`'s invariant, and `word::low64`'s invariant
+  (`be_from value (drop index w) ≡ low64 w`) and result (`n ≡ specs.low64 w`).
+- `lemmas/Words.antt`: `drop_step` matched on the numeral `0`, which AnTT doesn't allow in a
+  pattern; it uses `zero` now.
+- The oracle's `read_frame` loop is named after `buffer`, not `count`, in
+  `oracle/proofs/Invariants.antt`.
+- The vector test is `//:vectors_test`, since a test named `vectors` hid the `vectors/` folder in
+  its own runfiles, and `//:vectors_o3_test` runs the same vectors through the optimized build.
+
+No contract was weakened. `types::times_heads`'s `a ≤ result` and the functions that take
+`&mut Sink` went through `auto` as written.
 
 ## Layout
 
 ```
 Rattle.toml, Rattle.lock   shed manifest and lockfile
 MODULE.bazel               Bazel module; @rattle via local_path_override
-BUILD.bazel                crate evm_abi_rt (rattle_library), the oracle alias, the //:vectors test
+BUILD.bazel                crate evm_abi_rt (rattle_library), the oracle alias, the vector tests
 src/                       lib.rt, decode.rt, event.rt, types.rt, word.rt, utf8.rt, render.rt, error.rt
 specs/                     Lib.antt (what clauses see), Abi.antt (definitions), Lemmas.antt
 lemmas/                    Words.antt: lemmas that other crates may import
-proofs/                    Lib.antt (default tactic), Invariants.antt (invariants, measures, sizes)
+proofs/                    Lib.antt (default tactic, hand proofs), Invariants.antt (invariants, measures, sizes)
 oracle/                    crate evm_abi_oracle (rattle_binary, and .o3), in its own Bazel package
   src/main.rt              frame parsing and I/O
   specs/ proofs/
 vectors/                   NAME.hex (frame) and NAME.expected (line, status); README.md indexes them
 tools/                     abi_vectors.py (encoder, model, Keccak, generator), model_oracle.py,
                            run_vectors.sh
+.github/workflows/ci.yml   checks the vectors against the Python model (CI has no Rattle)
 ```
 
 ## License
