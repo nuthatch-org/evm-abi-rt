@@ -2,7 +2,7 @@
 
 -- Facts about words and big-endian numbers that the decoder's proofs share.
 
-from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
 from Rattle.evm_abi_rt.specs.Abi use be_from
 from native.List use drop, length
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -20,7 +20,7 @@ one_more_byte acc x small byte = omega
 
 -- Dropping `i` bytes and then one more is dropping `i + 1`, and the first byte left is the `i`th.
 pub drop_step : (i : ℕ) (bytes : List ℕ) (x : ℕ) (rest : List ℕ) → drop i bytes ≡ x ∷ rest → drop (suc i) bytes ≡ rest
-drop_step 0 (y ∷ ys) x rest is = ap (λ it. drop 1 it) is
-drop_step 0 [] x rest is = absurd (cc only is)
+drop_step zero (y ∷ ys) x rest is = ap (λ it. drop 1 it) is
+drop_step zero [] x rest is = absurd (cc only is)
 drop_step (suc i) [] x rest is = absurd (cc only is)
 drop_step (suc i) (y ∷ ys) x rest is = drop_step i ys x rest is

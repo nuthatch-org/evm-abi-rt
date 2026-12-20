@@ -1,0 +1,28 @@
+name: CI
+
+# The proved build needs a local, bootstrapped Rattle checkout, which a hosted runner doesn't
+# have, so `bazel build //...` and `bazel test //...` run locally (see README.md, "Building and
+# proving"). CI checks what needs no Rattle: the golden vectors against the Python encoder and
+# model, and the vector runner's syntax.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  vectors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check the golden vectors against the encoder and the model
+        run: python3 -I tools/abi_vectors.py check
+      - name: Check the vector runner's syntax
+        run: bash -n tools/run_vectors.sh

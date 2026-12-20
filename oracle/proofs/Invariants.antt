@@ -13,7 +13,7 @@ from native.List use length
 from std.Path use ◌≡◌
 
 abbrev pub read_frame {𝓁} : read_frame-given {𝓁, _}
-read_frame = record { loop-count = λ now. (length now.frame ≤ MAX_FRAME) × (length now.buffer ≡ 4096) }
+read_frame = record { loop-buffer = λ now. (length now.frame ≤ MAX_FRAME) × (length now.buffer ≡ 4096) }
 
 abbrev pub u32_be {𝓁} : u32_be-given {𝓁, _}
 u32_be = record { loop-index = λ now. (now.index ≤ 4) × (length now.bytes.now ≡ 4) }

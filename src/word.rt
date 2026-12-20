@@ -28,12 +28,14 @@ pub fn zeros(w: &[u8], start: usize, end: usize) -> bool
     requires { (start ≤ end) × (end ≤ length w.now) }
     ensures { result ≡ true → specs.AllZero (take (end - start) (drop start w.now)) }
 {
-    let mut index = start;
-    while index < end {
+    // From the end back to `start`, so that each byte checked is the head of the list of bytes
+    // checked so far, which is how `specs.AllZero` reads a list.
+    let mut index = end;
+    while index > start {
+        index -= 1;
         if w[index] != 0 {
             return false;
         }
-        index += 1;
     }
     true
 }

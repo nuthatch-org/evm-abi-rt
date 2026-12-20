@@ -3,5 +3,60 @@
 -- Every goal that isn't answered by hand goes to the default tactic. Most of this crate's goals are
 -- bounds and overflow facts that follow linearly from a check just before them, which is what the
 -- tactic is for. `Invariants.antt` gives each loop its invariant and measure, and each recursive
--- function its size.
+-- function its size. The few functional claims about words are answered by hand below.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.core.specs.Lemmas.Auto use auto
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use Rattle.evm_abi_rt.crate.needs as needs
+from native.List use drop, drop-take, drop_of_length-le, get_elem?, length, take
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Lists.
+
+-- The byte at `i` is the head of what is left after dropping `i` bytes.
+drop_at : (w : List ℕ) (i x : ℕ) → get_elem? w i ≡ some x → drop i w ≡ x ∷ drop (suc i) w
+drop_at [] i x at = absurd (cc only at)
+drop_at (y ∷ ys) zero x at = cc only at
+drop_at (y ∷ ys) (suc i) x at = drop_at ys i x at
+
+drop_cons : (w : List ℕ) (i j x : ℕ) → j ≡ i + 1 → get_elem? w i ≡ some x → drop i w ≡ x ∷ drop j w
+drop_cons w i j x ji at =
+    let e : suc i ≡ j = omega only ji in
+    subst (λ k. drop i w ≡ x ∷ drop k w) e (drop_at w i x at)
+
+take_cons : (n m x : ℕ) (rest : List ℕ) → n ≡ m + 1 → take n (x ∷ rest) ≡ x ∷ take m rest
+take_cons n m x rest nm =
+    let e : suc m ≡ n = omega only nm in
+    subst (λ k. take k (x ∷ rest) ≡ x ∷ take m rest) e refl
+
+-- Words.
+
+pub word-load-returns {𝓁} : needs.word-load-returns-goal {𝓁}
+word-load-returns known =
+    grind (auto, drop-take {A = ℕ} known.args.pos (known.args.pos + 32) known.args.data.now)
+
+pub word-zeros-loop-index-preserved {𝓁} : needs.word-zeros-loop-index-preserved-goal {𝓁}
+word-zeros-loop-index-preserved known =
+    let i = known.index.result in
+    let w = known.args.w.now in
+    grind (auto,
+      drop_cons w i known.loop-index.index known.element-w.value omega known.element-w.is,
+      take_cons (known.args.end - i) (known.args.end - known.loop-index.index) known.element-w.value
+        (drop known.loop-index.index w) omega)
+
+pub word-low64-loop-index-preserved {𝓁} : needs.word-low64-loop-index-preserved-goal {𝓁}
+word-low64-loop-index-preserved known =
+    grind (auto,
+      drop_cons known.args.w.now known.loop-index.index known.index.result known.element-w.value omega
+        known.element-w.is)
+
+pub word-low64-returns {𝓁} : needs.word-low64-returns-goal {𝓁}
+word-low64-returns known =
+    grind (auto,
+      drop_of_length-le {A = ℕ} known.args.w.now {i = known.loop-index.index} omega)

@@ -102,6 +102,8 @@ pub struct Error {
 }
 
 /// Refuses the input with `code` at `at`.
-pub fn fail<T>(code: Code, at: usize) -> Result<T, Error> {
+pub fn fail<T>(code: Code, at: usize) -> Result<T, Error>
+    ensures { elim result [ Ok _ ↦ ⊥ | Err _ ↦ ⊤ ] }
+{
     Err(Error { code, at })
 }
