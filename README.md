@@ -1,23 +1,9 @@
 # evm-abi-rt
 
 A clean-room decoder for the Solidity contract ABI and for EVM event logs, written in
-[Rattle](../rattle/rattle) so that its safety and termination are proved. It is also a standalone
-oracle that reads stdin and writes stdout, for differential testing of
-[Nuthatch](https://github.com/nuthatch-org/nuthatch)'s alloy-based decoding.
-
-- **`evm_abi_rt`** (the package root: `src/`, `specs/`, `lemmas/`, `proofs/`) is the library: a head/tail ABI decoder and an event log decoder. It is
-  `#![total]`, so each function is proved never to panic and always to return, on every input.
-- **`evm_abi_oracle`** (`oracle/`) is a Linux x86-64 executable that takes one binary request frame
-  on stdin and prints one line of canonical text. It calls no foreign code, so Rattle's verdict on
-  the executable covers all of its machine code.
-- **`vectors/`** holds 59 golden vectors: real-world event logs, dynamic and nested types, and
-  adversarial payloads, each with the exact line and exit status that the oracle must produce.
-
-> **Status.** `bazel build //...` compiles both crates and proves every contract in `src/`,
-> `specs/`, `lemmas/`, `proofs/` and `oracle/` with Rattle's prover, with no axioms, and the oracle
-> passes all 59 golden vectors (`bazel test //...`). The vectors also agree with an independent
-> Python encoder and with a line-by-line Python model of the decoder (`tools/abi_vectors.py`). See
-> [Proof status](#proof-status) for which goals are answered by hand.
+[Rattle](../rattle/rattle). The library requests totality. The Linux x86-64 oracle reads
+one binary request on stdin and writes one line on stdout. See [Proof status](#proof-status)
+for the scope of the contracts and the evidence available for the 62 golden vectors.
 
 ## Architecture
 
@@ -39,11 +25,9 @@ oracle that reads stdin and writes stdout, for differential testing of
 ```
 
 The decoder never builds a value tree. It streams canonical text into a `Sink`, so it has no
-recursive data types to prove anything about. Its recursion follows the **type descriptor** and
-never the payload: each recursive call spends one unit of `fuel`, which starts at 32. An offset can
-point anywhere, backwards at its own head or into another value's tail, and decoding still returns,
-because it can only re-read bytes and never loop. A work budget of `4 × payload bytes + 1024`
-units bounds how much a short payload can make the decoder do through overlapping offsets.
+recursive data types to prove anything about. The decoder follows the type descriptor with initial fuel 32.
+A runtime budget of `4 × payload bytes + 1024` limits charges for repeated visits to
+shared tails. See [Known limits](#known-limits) for what those charges omit.
 
 | Module | What it does |
 |---|---|
@@ -56,23 +40,11 @@ units bounds how much a short payload can make the decoder do through overlappin
 | `src/error.rt` | The 15 structured error codes |
 | `oracle/src/main.rt` | Frame parsing and stdin/stdout I/O |
 
-## What is proved
+## Contract sources
 
-Building runs AnTT over every contract in `src/` and fails unless all of them check (see
-[Proof status](#proof-status)). `specs/Abi.antt` defines the
-vocabulary, and the contracts that use it are in the `.rt` files.
-
-| Property | How |
-|---|---|
-| **Memory and bounds safety** on untrusted calldata and logs | Rattle has no run-time bounds checks: every `data[i]` and `&data[a..b]` is a proof obligation. `word::load` promises `specs.Fits pos 32 (length data)` and `w ≡ specs.word_at data pos`. `decode::element` promises `specs.HeadInside base head size (length data)` before any caller advances past a head |
-| **No offset or length wraparound** | Every `+`, `-` and `*` is an overflow obligation. Offsets and lengths come only from `word::offset` and `word::prefix`, which promise `n ≡ specs.low64 w` and `n ≤ 2^64 - 1`, or refuse the word if its top 24 bytes aren't zero. Each is compared with the bytes that remain (`len - base`) before it is added to anything. Head sizes saturate at `specs.HEAD_CAP` (`types::add_heads`, `types::times_heads`) |
-| **Termination** on malformed, cyclic, overlapping or truncated offsets | The crate is `#![total]`. Recursion is measured by `fuel` (`proofs/Invariants.antt`: `value = 4·fuel`, `element = 4·fuel+1`, `same`/`fields = 4·fuel+2`, `shape = fuel`), and every loop has a measure. A dynamic array's length is checked against `(len - base) / head` before the loop, and `types::shape` proves `32 ≤ head` |
-| **Word alignment and head/tail invariants** | `types::shape` promises that a dynamic type's head is exactly 32 bytes and a static type's head is at least 32. Strict mode refuses unaligned offsets (`specs.Aligned`), non-zero padding after `bytes`/`string` contents (`specs.padding`), and dirty high bits in `uintN`, `intN` (sign extension), `address`, `bytesN` and `function` |
-| **Never panics, zero FFI** | The oracle is `#![never_panics]`. Its only I/O is `std::io::read` on stdin and `std::io::write_all` on stdout, and it is `#[unconfined]` only in the three functions that make those calls. With no `cc_deps` or `rust_deps`, its verdict (`IsCompiledFrom`) covers the whole executable |
-
-What it does **not** prove (yet): that the text it prints is *the* ABI decoding of the payload.
-That functional claim would need a spec of the full ABI. The golden vectors and the Python model
-cover it by testing instead.
+`specs/Abi.antt` defines the predicates used by the contracts in `src/`.
+`proofs/Lib.antt` uses the default tactic and explicit list lemmas for word reads,
+zero checks and low-64-bit extraction. See [Proof status](#proof-status).
 
 ## Wire protocol
 
@@ -213,8 +185,8 @@ RATTLE=--override_module=rattle=/path/to/rattle/rattle   # omit if ../rattle/rat
 
 bazel build //... $RATTLE                       # compile, and prove every contract of both crates
 bazel test //... $RATTLE                        # the golden vectors, through both oracle builds
-bazel test //:vectors_test $RATTLE              # just the proved debug oracle
-bazel build //oracle:evm_abi_oracle.o3 $RATTLE  # an optimized build of the same proved source
+bazel test //:vectors_test $RATTLE              # just the debug oracle
+bazel build //oracle:evm_abi_oracle.o3 $RATTLE  # an optimized build of the same source
 bazel run //:evm_abi_rt.dev $RATTLE             # recheck only what changed while editing proofs
 bazel run //:evm_abi_rt.dev $RATTLE -- --only decode-   # just the decoder's functions
 ```
@@ -223,14 +195,13 @@ The first build also checks Rattle's own `core` and `std`, which takes a few min
 only redo what changed. Proofs run inside the Bazel actions (`Checking the contracts of` and
 `Checking the theorem of`), and the build fails if any goal is left open.
 
-A passing build prints nothing about its proofs except axioms, and there should be none.
-`bazel-bin/oracle/evm_abi_oracle` is the verified executable:
+Inspect the build log and verdicts for axioms. Run the debug executable with:
 
 ```sh
 tools/run_vectors.sh bazel-bin/oracle/evm_abi_oracle vectors
 ```
 
-Without Bazel or proofs, the Python model gives the same answers, and can test the runner:
+The Python model can test the runner independently of Bazel:
 
 ```sh
 python3 tools/abi_vectors.py check                 # vectors/ agree with the encoder and the model
@@ -262,33 +233,96 @@ the vector tests and the `rules_shell` dependency.
 
 ## Proof status
 
-Everything is proved; nothing is admitted, skipped or listed as unproved, and the verdicts list no
-axioms. `proofs/Lib.antt` sends most goals to Rattle's default tactic, `auto`. The code is written
-so that most goals are linear facts that follow from a check just before them: each index and
-subtraction is guarded, constant multiplications replace shifts where a value matters, and `low64`
-has a guard that can never fire but keeps its multiplication linear. `proofs/Invariants.antt` gives
-each loop its invariant and measure, and each recursive function its size.
+**Measured at baseline 5c502ab.** The clean build stopped during registry access for
+`rules_shell/0.8.0/MODULE.bazel` with `Operation not permitted`. No prover verdict was
+available. A source scan of `.rt` and `.antt` files found no axiom, admit, assume,
+postulate or sorry declarations. This cannot establish an axiom-free build.
 
-The first build needed these changes:
+**Inferred from source.** Every public function below inherits `#![total]` from
+`src/lib.rt`. T means termination and freedom from panic under the function's
+preconditions. The two decoder entry points have no preconditions on their slices.
+The table reports additional contracts on success unless otherwise indicated.
 
-- `error::fail` now promises that it returns `Err`. Without that, no caller could prove its
-  contract on a path that refuses the input.
-- `word::zeros` scans from `end` back to `start`, so that its invariant
-  `AllZero (take (end - index) (drop index w))` grows at the head of the list, the way
-  `specs.AllZero` reads one. It returns the same answer as before.
-- `proofs/Lib.antt` answers five goals by hand, from three small list lemmas (`drop_at`,
-  `drop_cons`, `take_cons`) and the library's `drop-take` and `drop_of_length-le`:
-  `word::load`'s `w ≡ word_at data pos`, `word::zeros`'s invariant, and `word::low64`'s invariant
-  (`be_from value (drop index w) ≡ low64 w`) and result (`n ≡ specs.low64 w`).
-- `lemmas/Words.antt`: `drop_step` matched on the numeral `0`, which AnTT doesn't allow in a
-  pattern; it uses `zero` now.
-- The oracle's `read_frame` loop is named after `buffer`, not `count`, in
-  `oracle/proofs/Invariants.antt`.
-- The vector test is `//:vectors_test`, since a test named `vectors` hid the `vectors/` folder in
-  its own runfiles, and `//:vectors_o3_test` runs the same vectors through the optimized build.
+| Public functions by source module | Contract and intended property | Status |
+|---|---|---|
+| decode::decode_params, event::decode_event | T, return Ok or Err for arbitrary descriptors and bytes | UNVERIFIED |
+| decode::value | T given an in-range position, descriptor cursor advances within bounds | UNVERIFIED |
+| decode::element | T given ordered in-range base/head, HeadInside on success | UNVERIFIED |
+| error::Code::number | T, code in 1..15 | UNVERIFIED |
+| error::Code::name, error::Code::is_frame, types::is_value_type, utf8::valid | T only | UNVERIFIED |
+| error::fail | T, excludes Ok | UNVERIFIED |
+| render::budget_for, render::describe | T only | UNVERIFIED |
+| render::Sink::new | T, initial budget equals argument | UNVERIFIED |
+| render::Sink::charge | T, subtract units on Ok, preserve budget on Err | UNVERIFIED |
+| render::Sink::byte, text, hex, quantity, decimal | T, preserve budget | UNVERIFIED |
+| render::digit | T for inputs below 16, lowercase ASCII digit formula | UNVERIFIED |
+| types::tag, fixed_count, width | T, descriptor bytes available, positive count or width in 1..32 where applicable | UNVERIFIED |
+| types::add_heads, times_heads | T for capped inputs and positive multiplier, capped result at least as large as each head operand | UNVERIFIED |
+| types::shape | T, advances within descriptor, head in 32..HEAD_CAP, dynamic implies 32 | UNVERIFIED |
+| word::load | T, exact 32-byte slice or insufficient room | UNVERIFIED |
+| word::zeros, ones | T for a valid range, only zeros promises all-zero bytes when true | UNVERIFIED |
+| word::low64, offset, prefix | T for 32 bytes, numeric equality and range on success, strict offset alignment | UNVERIFIED |
+| word::padding, negate | T (32-byte input for negate), padding formula and result below 32 for padding | UNVERIFIED |
 
-No contract was weakened. `types::times_heads`'s `a ≤ result` and the functions that take
-`&mut Sink` went through `auto` as written.
+In `proofs/Invariants.antt`, recursion sizes are fuel for shape, 4 × fuel for value,
+4 × fuel + 1 for element and 4 × fuel + 2 for same and fields. Loop measures count
+remaining bytes (hex, quantity, zeros, ones, low64, negate), digits (both decimal
+loops), elements (times_heads, shape, same, fields, both event_into passes), or
+UTF-8 input and continuation bytes (both valid loops).
+
+The nine private functions in `oracle/src/main.rt` inherit `#![never_panics]`
+(UNVERIFIED). `oracle/proofs/Invariants.antt` gives read_frame and u32_be loop
+invariants without termination measures. The three `#[unconfined]` functions are
+read_frame, emit and main. They permit external I/O effects. Reads on fd 0 and
+writes on fd 1 may block or fail. No contract guarantees a line reaches the caller.
+
+### Known limits
+
+* **Output size — UNVERIFIED.** Let B = 4n + 1024 in mathematical integers, with
+  n = data length plus topic bytes for events. A candidate goal on every path,
+  including partial output before Err, is `len(out) ≤ 128 B + 128` for a fresh decoder.
+  Prove budget_for(n) ≤ B including saturation and start with an empty vector.
+  For value and element, prove remaining budget never increases and
+  `Δlen + 1 ≤ 128 × spent` on success, `Δlen ≤ 128 × spent` on failure.
+  The spare byte on success pays for a following comma, even if the next child fails.
+  Carry that credit through same and fields. A container spends one unit for its
+  delimiters. Reserve the additive constant for the empty tuple or event envelope.
+  This requires length contracts for byte (+1), text (+length), hex (+2 × length),
+  quantity (at most 3 + 2 × length) and decimal (at most 20), plus preservation of
+  output by charge. Current contracts omit these facts. No prover run reached this goal.
+* **Work and peak memory — UNVERIFIED.** The guard charges values and byte contents.
+  Descriptor rescans in shape, UTF-8 validation before charge in bytes_value, vector
+  capacity, reallocation and stack use require separate accounting. A cost theorem
+  must include descriptor length and topics as well as payload length. Neither
+  termination nor a logical output length bound supplies an RSS guarantee.
+* **Functional correctness — tested only in the Python model here.** No full ABI
+  relation specifies acceptance, rejection, error offsets, canonical text, UTF-8,
+  strict padding, event topics or equivalence to another decoder. The library
+  cannot establish how a caller classifies errors or retries them.
+
+### Shared-tail regression cases
+
+Each of d array levels has width k. All sibling offsets share the next block.
+The payload takes 32 × (1 + d × (1 + k)) bytes for k^d logical leaves.
+The root tuple also costs one unit. Measured with the Python model, all three
+exit with status 1. Native O0/O3 time and peak RSS are UNVERIFIED.
+
+| d × k | Payload bytes | Budget | Model line | Native seconds / peak RSS |
+|---|---:|---:|---|---|
+| 8 × 4 | 1,312 | 6,272 | `err 15 budget_exceeded @1152` | unavailable |
+| 5 × 8 | 1,472 | 6,912 | `err 15 budget_exceeded @1376` | unavailable |
+| 3 × 1000 | 96,128 | 385,536 | `err 15 budget_exceeded @68832` | unavailable |
+
+`tools/make_frame.py --raw '(uint8)' 0x01` builds a deliberately short parameter
+frame. Supply a full ABI word for a valid uint8. The vector runner needs Python 3,
+timeout and prlimit. The largest fixture stores depth and width in a .nested file.
+
+```sh
+python3 tools/amplify.py 3 1000 --raw > shared.frame
+for exe in bazel-bin/oracle/evm_abi_oracle{,.o3}; do
+    /usr/bin/time -v timeout 30 prlimit --as=3221225472 --cpu=30 "$exe" < shared.frame
+done
+```
 
 ## Layout
 

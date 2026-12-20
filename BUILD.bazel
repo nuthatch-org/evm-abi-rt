@@ -27,7 +27,7 @@ sh_test(
         "$(rootpath //oracle:evm_abi_oracle)",
         "vectors",
     ],
-    data = ["//oracle:evm_abi_oracle"] + glob(["vectors/**"]),
+    data = ["//oracle:evm_abi_oracle", "tools/amplify.py"] + glob(["vectors/**"]),
 )
 
 # The same vectors through the release build.
@@ -38,5 +38,5 @@ sh_test(
         "$(rootpath //oracle:evm_abi_oracle.o3)",
         "vectors",
     ],
-    data = ["//oracle:evm_abi_oracle.o3"] + glob(["vectors/**"]),
+    data = ["//oracle:evm_abi_oracle.o3", "tools/amplify.py"] + glob(["vectors/**"]),
 )

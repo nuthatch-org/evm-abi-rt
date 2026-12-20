@@ -23,6 +23,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from amplify import nested_frame
+
 ROOT = Path(__file__).resolve().parent.parent
 VECTORS = ROOT / "vectors"
 
@@ -779,6 +781,12 @@ class Vector:
     frame: bytes
     expected: str
     status: int
+    recipe: str = ""
+
+    def fixture(self) -> tuple[Path, str]:
+        if self.recipe:
+            return VECTORS / f"{self.name}.nested", self.recipe + "\n"
+        return VECTORS / f"{self.name}.hex", self.frame.hex() + "\n"
 
 
 def addr(s: str) -> str:
@@ -1006,6 +1014,14 @@ def vectors() -> list[Vector]:
                        "string: the work budget refuses the quadratic blow-up",
                        params_frame(descriptor(tup(array(STRING))), bomb), "budget_exceeded"))
 
+    for depth, count in [(8, 4), (5, 8), (3, 1000)]:
+        name = f"shared_tail_{depth}x{count}"
+        frame = nested_frame(depth, count)
+        line, status = oracle(frame)
+        assert line.startswith("err 15 budget_exceeded @") and status == 1
+        out.append(Vector(name, f"{depth} array levels of width {count} sharing child tails",
+                          frame, line, status, f"{depth} {count}" if count == 1000 else ""))
+
     # Descriptors.
     deep = b"\x12\x01" * 40 + b"\x04"
     out.append(refused("type_too_deep", "A descriptor that nests 40 tuples deep",
@@ -1050,7 +1066,8 @@ def write() -> None:
              "`tools/run_vectors.sh` against the oracle and by `python3 tools/abi_vectors.py check` "
              "against the model.", "", "| Vector | Status | What it covers |", "|---|---|---|"]
     for v in vectors():
-        (VECTORS / f"{v.name}.hex").write_text(v.frame.hex() + "\n")
+        path, contents = v.fixture()
+        path.write_text(contents)
         (VECTORS / f"{v.name}.expected").write_text(f"{v.expected}\n{v.status}\n")
         index.append(f"| `{v.name}` | {v.status} | {v.about} |")
     (VECTORS / "README.md").write_text("\n".join(index) + "\n")
@@ -1065,14 +1082,15 @@ def check() -> int:
         if (line, status) != (v.expected, v.status):
             print(f"model disagrees on {v.name}:\n  want {v.expected} [{v.status}]\n  got  {line} [{status}]")
             failures += 1
-        hex_path, expected_path = VECTORS / f"{v.name}.hex", VECTORS / f"{v.name}.expected"
-        if not hex_path.exists() or hex_path.read_text() != v.frame.hex() + "\n":
+        hex_path, contents = v.fixture()
+        expected_path = VECTORS / f"{v.name}.expected"
+        if not hex_path.exists() or hex_path.read_text() != contents:
             print(f"stale or missing {hex_path.name}")
             failures += 1
         if not expected_path.exists() or expected_path.read_text() != f"{v.expected}\n{v.status}\n":
             print(f"stale or missing {expected_path.name}")
             failures += 1
-    for path in VECTORS.glob("*.hex"):
+    for path in [*VECTORS.glob("*.hex"), *VECTORS.glob("*.nested")]:
         if path.stem not in names:
             print(f"unknown vector {path.name}")
             failures += 1
