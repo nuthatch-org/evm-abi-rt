@@ -20,7 +20,7 @@ alias(
 
 # Runs the proved oracle on every golden vector.
 sh_test(
-    name = "vectors",
+    name = "vectors_test",
     srcs = ["tools/run_vectors.sh"],
     args = [
         "$(rootpath //oracle:evm_abi_oracle)",

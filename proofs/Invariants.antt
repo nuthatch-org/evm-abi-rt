@@ -17,10 +17,10 @@ from Rattle.evm_abi_rt.crate.given use
     render-impl-Sink-hex-given, render-impl-Sink-quantity-given, types-shape-given,
     types-times_heads-given, utf8-valid-given, word-low64-given, word-negate-given, word-ones-given,
     word-zeros-given
-from Rattle.evm_abi_rt.specs use HEAD_CAP, be_from, low64
+from Rattle.evm_abi_rt.specs use AllZero, HEAD_CAP, be_from, low64
 from Rattle.evm_abi_rt.types use error-Code, render-Sink, types-Shape
 from RattleOwnership.References use MutValue, RefValue
-from native.List use drop, length
+from native.List use drop, length, take
 from std.Bool use Bool
 from std.List use List
 from std.Path use ◌≡◌
@@ -70,10 +70,13 @@ render-impl-Sink-decimal = record {
 
 -- Words.
 
+-- The bytes from `index` to `end` are the ones checked so far, and all of them are zero.
 abbrev pub word-zeros {𝓁} : word-zeros-given {𝓁, _}
 word-zeros = record {
-  loop-index = λ now. (now.start ≤ now.index) × (now.index ≤ now.end) × (now.end ≤ length now.w.now);
-  loop-index-measure = λ now. now.end - now.index;
+  loop-index = λ now.
+      (now.start ≤ now.index) × (now.index ≤ now.end) × (now.end ≤ length now.w.now)
+      × AllZero (take (now.end - now.index) (drop now.index now.w.now));
+  loop-index-measure = λ now. now.index;
 }
 
 abbrev pub word-ones {𝓁} : word-ones-given {𝓁, _}
