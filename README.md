@@ -184,11 +184,13 @@ frame position for `frame`.
 ### Strict and lenient modes
 
 Strict mode (flag bit 0) is the ABI as Solidity's encoder writes it: aligned offsets, zero padding
-and exact sign extension. Lenient mode follows alloy's non-validating decoder, which Nuthatch uses.
-It doesn't check padding or alignment, it keeps the low 20 bytes of an address and the first N
-bytes of a `bytesN`, and it prints the whole word of a `uintN` or `intN`. Nuthatch saturates such
-values into its narrower `U64`/`I64` storage after decoding. Both modes refuse a `bool` other than
-0 or 1, invalid UTF-8, and any offset or length that doesn't fit in the data.
+and exact sign extension. Lenient mode mirrors most of alloy's non-validating decoder (which Nuthatch uses):
+it doesn't check padding or alignment, it keeps the low 20 bytes of an address and the first N
+bytes of a `bytesN`, and it prints the whole word of a `uintN` or `intN` (Nuthatch saturates such
+values into its narrower `U64`/`I64` storage after decoding). Both modes here refuse a `bool` other
+than 0 or 1, invalid UTF-8, and any offset or length that doesn't fit in the data — note that alloy
+itself (and therefore Nuthatch) is more permissive and accepts non-0/1 `bool` words as `true` and
+decodes invalid UTF-8 strings lossily.
 
 | Nuthatch `StorageKind` | Oracle text |
 |---|---|
